@@ -1,6 +1,7 @@
 """Run a bounded Battlegrounds training session without network access."""
 import argparse
 from contextlib import contextmanager
+import ctypes
 import json
 import math
 import msvcrt
@@ -473,6 +474,9 @@ def main():
                 save(run / "state.json", state)
             print(f"从第 {state['last']} 批继续，训练总时长 {state['budget']/60:g} 分钟。", flush=True)
         if args.shutdown_after:
+            # Keep Windows awake for this process while allowing the display to turn off.
+            if not ctypes.windll.kernel32.SetThreadExecutionState(0x80000000 | 0x00000001):
+                raise RuntimeError("无法阻止 Windows 自动睡眠。")
             print("本次将在训练和复测成功结束、报告保存后关机。可以用暂停快捷方式提前结束。", flush=True)
         try:
             train(folder, run, state)
@@ -488,6 +492,9 @@ def main():
         except KeyboardInterrupt:
             print("已暂停。下次打开可以从已有存档继续。")
             raise SystemExit(130) from None
+        finally:
+            if args.shutdown_after:
+                ctypes.windll.kernel32.SetThreadExecutionState(0x80000000)
 
 
 if __name__ == "__main__":
