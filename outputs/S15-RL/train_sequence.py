@@ -13,8 +13,9 @@ import subprocess
 import time
 
 ROOT = Path(__file__).resolve().parent
-EXE = ROOT / "sequence.exe"
-SAFE_EXE = ROOT / "sequence.exe"
+EXE = ROOT / "economy.exe"
+ROUTE_METRICS = ("searches", "alternatives", "chains", "cycles", "late_swaps", "interrupted", "rejected")
+PLAN_SIZE = 32
 START = ROOT / "models/growth-b3544.json"
 RIVALS = (296, 304, 312, 320, 328)
 COMMON = ("--trained-rivals", "--growth-test=2", "--upgrade", "--guard", "--timewarp")
@@ -43,8 +44,8 @@ def lock(folder):
         yield
 
 
-def call(run, *arguments, executable=None):
-    executable = EXE if executable is None else executable
+def call(run, *arguments):
+    executable = EXE
     result = subprocess.run([str(executable), *map(str, arguments)], cwd=run,
                             stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
     lines = result.stdout.decode("utf8", errors="replace")
@@ -57,16 +58,11 @@ def call(run, *arguments, executable=None):
     return lines
 
 
-def evaluate(run, model, seed, games, label, flags, executable=None):
+def evaluate(run, model, seed, games, label, flags):
     path = run.resolve() / (label + ".json")
     if not path.exists():
         part = path.with_suffix(".writing")
-        try:
-            call(run, "eval", model, seed, games, part, *COMMON, *flags, executable=executable)
-        except RuntimeError:
-            if executable == SAFE_EXE:
-                raise
-            call(run, "eval", model, seed, games, part, *COMMON, *flags, executable=SAFE_EXE)
+        call(run, "eval", model, seed, games, part, *COMMON, *flags)
         path_data = load(part)
         verify_rows(path_data, seed, games)
         part.replace(path)
@@ -174,84 +170,100 @@ def request_pause(folder):
     print(f"训练已停止，最近保存到第 {load(run / 'state.json')['last']} 批。")
 
 
+def run_batch(run, state):
+    batch = state["last"]
+    start_model = checkpoint(batch) if batch > state["base_batch"] else "models/base.json"
+    target = batch + 1
+    model = checkpoint(target)
+    metrics = None
+    if not (run / model).exists():
+        command = ("train", target, start_model, *COMMON, *DEV, "--growth-train",
+                   "--keep-optimizer", f"--training-seed={state['seed']}", "--skip-dev")
+        try:
+            lines = call(run, *command)
+        except RuntimeError as error:
+            if not any(str(code) in str(error) for code in (3221225501, 3221226356, 3221225477,
+                                                            -1073741795, -1073740940, -1073741819)):
+                raise
+            print("模拟器中断，检查最近一批存档，最多重试一次。", flush=True)
+            lines = "" if (run / model).exists() else call(run, *command)
+        if lines:
+            record = next(line for line in lines.splitlines() if line.startswith("routes "))
+            metrics = dict(zip(ROUTE_METRICS, map(int, record.split()[1:]), strict=True))
+            if metrics["rejected"]:
+                raise RuntimeError("出现非法动作，请查看 run.log")
+    before = load(run / start_model)["theta"]
+    saved = load(run / model)
+    after = saved["theta"]
+    frozen = len(after) - PLAN_SIZE
+    if (saved["batch"] != target or after[:frozen] != before[:frozen]
+            or len(before) not in (frozen, len(after)) or not all(map(math.isfinite, after))):
+        raise RuntimeError("存档批次或权重校验失败。")
+    if metrics is not None:
+        totals = state.setdefault("totals", dict.fromkeys(ROUTE_METRICS, 0))
+        for name, count in metrics.items():
+            totals[name] += count
+    else:
+        state["missing_metrics"] = True
+    state["last"] = target
+
+
 def train(folder, run, state):
     state_file = run / "state.json"
     started = time.monotonic()
+    dev_seed = state["seed"] + 100_000_000
     prefix = state["seed"]
-    dev_seed = prefix + 100_000_000
     spent = state["seconds"]
-    print(f"连续决策训练 | 起点 {state['source']} | 每 {state['step']} 批存档 | 目标 {state['budget']/60:g} 分钟",flush=True)
+    dev_size = 128 if state["test"] else 1024
+
+    def persist():
+        state["seconds"] = spent + time.monotonic() - started
+        save(state_file, state)
+
+    print(f"经济循环与换怪 | 起点 {state['source']} | 每批存档，每 {state['step']} 批评测 | 目标 {state['budget']/60:g} 分钟", flush=True)
     if "dev_base" not in state:
         print("正在测起点，完成后自动开始训练。", flush=True)
-        state["dev_base"] = dev_loss(evaluate(run, "models/base.json", dev_seed, 1024, "dev-base", DEV))
-        save(state_file, state)
+        state["dev_base"] = dev_loss(evaluate(run, "models/base.json", dev_seed, dev_size, "dev-base", DEV))
+        persist()
     reason = "达到训练时限"
     while "reason" not in state:
         if pause_requested(folder):
             return
+        last_eval = state["history"][-1]["batch"] if state["history"] else state["base_batch"]
+        target = min(last_eval + state["step"], MAX_BATCH)
+        if state["last"] == last_eval:
+            if state["history"] and state["seconds"] >= state["budget"]:
+                break
+            if state["limit"] and len(state["history"]) >= state["limit"]:
+                reason = "达到训练批次数"
+                break
+            if last_eval >= MAX_BATCH:
+                reason = "达到训练器批次上限"
+                break
+            if state["best"] and state["patience"] and len(state["history"]) - state["best"]["index"] >= state["patience"]:
+                reason = "开发桌连续多轮未明显刷新最好成绩"
+                break
+        while state["last"] < target:
+            run_batch(run, state)
+            persist()
+            games = (state["last"] - state["base_batch"]) * 256
+            print(f"已保存第 {state['last']} 批，完成 {games:,} 局，用时 {state['seconds']/60:.1f} 分钟。", flush=True)
+            if pause_requested(folder):
+                return
+            if state["seconds"] >= state["budget"]:
+                break
         batch = state["last"]
-        if state["history"] and (time.monotonic() - started + spent >= state["budget"]):
-            break
-        if state["limit"] and len(state["history"]) >= state["limit"]:
-            reason = "达到训练批次数"
-            break
-        if batch + state["step"] > MAX_BATCH:
-            reason = "达到训练器批次上限"
-            break
-        best = state["best"]
-        if best is not None and state["patience"] and len(state["history"]) - best["index"] >= state["patience"]:
-            reason = "开发桌连续多轮未明显刷新最好成绩"
-            break
-        target = batch + state["step"]
-        model = checkpoint(target)
-        if (run / model).is_file():
-            # The trainer may have saved just before an interruption.
-            rows = evaluate(run, model, dev_seed, 1024, f"recovered-{target}", DEV,
-                            executable=SAFE_EXE)
-            score = dev_loss(rows)
-        else:
-            start_model = checkpoint(batch) if state["history"] else "models/base.json"
-            print(f"已用 {state['seconds']/60:.1f} 分钟。正在训练到第 {target} 批，已完成 {(batch - state['base_batch']) * 256:,} 局。", flush=True)
-            command = ("train", target, start_model, *COMMON, *DEV, "--growth-train",
-                       "--keep-optimizer", f"--training-seed={prefix}", f"--dev-seed={dev_seed}",
-                       "--save-every=100001")
-            try:
-                lines = call(run, *command)
-            except RuntimeError as error:
-                native_crash = any(code in str(error) for code in (
-                    "退出码 3221226356", "退出码 -1073740940",
-                    "退出码 3221225477", "退出码 -1073741819",
-                ))
-                if not native_crash:
-                    raise
-                with (run / "run.log").open("a", encoding="utf8") as handle:
-                    handle.write(f"训练器异常退出。保留检查点，单线程重试第 {target} 批。\n")
-                if (run / model).is_file():
-                    rows = evaluate(run, model, dev_seed, 1024, f"recovered-{target}", DEV,
-                                    executable=SAFE_EXE)
-                    score = dev_loss(rows)
-                    lines = None
-                else:
-                    lines = call(run, *command, executable=SAFE_EXE)
-            if lines is not None:
-                fields = lines.strip().splitlines()[-1].split("|")
-                if int(fields[0]) != target or int(fields[4]) != 0 or not (run / model).is_file():
-                    raise RuntimeError("训练返回的存档或开发评测异常。")
-                score = round(float(fields[2]) * 2048) / 2048  # 1024 games, half-point rewards
-        before = load(run / (checkpoint(batch) if state["history"] else "models/base.json"))["theta"]
-        after = load(run / model)["theta"]
-        if after[:-16] != before[:len(after)-16] or after[-16:] == before[-16:]:
-            raise RuntimeError("连续决策权重校验失败，已停止。")
-        state["last"] = target
-        entry = {"batch": target, "rank": score, "index": len(state["history"]) + 1}
+        print(f"正在评测第 {batch} 批。", flush=True)
+        rows = evaluate(run, checkpoint(batch), dev_seed, dev_size, f"dev-{batch}", DEV)
+        if any(row["rejected"] for row in rows):
+            raise RuntimeError("开发桌出现非法动作。")
+        score = dev_loss(rows)
+        entry = {"batch": batch, "rank": score, "index": len(state["history"]) + 1}
         state["history"].append(entry)
-        if best is None or score < best["rank"]:
+        if state["best"] is None or score < state["best"]["rank"]:
             state["best"] = entry
-        state["seconds"] = spent + time.monotonic() - started
-        save(state_file, state)
-        print(f"已保存第 {target} 批，开发桌综合分 {1-score:.2%}，起点 {1-state['dev_base']:.2%}。",flush=True)
-        if pause_requested(folder):
-            return
+        persist()
+        print(f"开发桌综合分 {1-score:.2%}，起点 {1-state['dev_base']:.2%}。", flush=True)
     if "reason" not in state:
         state["reason"] = reason
         save(state_file, state)
@@ -282,8 +294,8 @@ def train(folder, run, state):
     )
     for i,room in enumerate(ROOMS):
         rows=load(run / f"eval-{i}-candidate.json")
-        results[room]["searches"]=sum(r["searches"] for r in rows)
-        results[room]["changes"]=sum(r["changes"] for r in rows)
+        for metric in ("searches","changes","alternatives","chains","cycles","late_swaps","interrupted"):
+            results[room][metric]=sum(r[metric] for r in rows)
     write_summary(folder, run, state, results, improved)
     if improved and not state["test"]:
         save(folder / "current.json", {"model": str(run / checkpoint(best["batch"]))})
@@ -297,7 +309,7 @@ def write_summary(folder, run, state, results, improved):
     if state["test"]:
         verdict = "流程测试，未更换正式存档"
     lines = [
-        "# 第三阶段 · 连续决策训练摘要", "",
+        "# 第四阶段 · 经济循环与换怪训练摘要", "",
         f"- 结果 {verdict}",
         f"- 训练 {(state['last'] - state['base_batch']) * 256:,} 局，用时约 {state['seconds'] / 60:.1f} 分钟。{state['reason']}。",
         f"- 起始存档 {state['source']}，候选第 {best['batch']} 批",
@@ -306,8 +318,13 @@ def write_summary(folder, run, state, results, improved):
         "| 模拟对手 | 吃鸡率 | 前四率 | 第八率 | 第14回合最大单怪中位数 | 过千场数 |",
         "| --- | --- | --- | --- | --- | --- |",
     ]
-    lines.insert(2,"- 第 5 回合起，每回合最多比较一次，每次最多 5 条路线，每条最多试走 5 步。以下为独立复测数据。")
-    lines[3:3]=[f"- {room}共比较 {r['searches']} 次，选择原策略以外动作 {r['changes']} 次。" for room,r in results.items()]
+    totals = state.get("totals", dict.fromkeys(ROUTE_METRICS, 0))
+    details=[f"- 训练探索共比较 {totals['searches']} 次，完成连招 {totals['chains']} 次，其中过牌卖回 {totals['cycles']} 次，后期换怪 {totals['late_swaps']} 次，计划中断 {totals['interrupted']} 次。"]
+    if state.get("missing_metrics"):
+        details.append("- 部分存档由中断恢复，上述探索次数仅统计有完整记录的批次。")
+    for room,r in results.items():
+        details.append(f"- {room}独立复测共比较 {r['searches']} 次，改变首步 {r['changes']} 次，完成连招 {r['chains']} 次，其中过牌卖回 {r['cycles']} 次，后期换怪 {r['late_swaps']} 次，计划中断 {r['interrupted']} 次。")
+    lines[3:3]=details
     for room, result in results.items():
         a, b = result["base"], result["candidate"]
         lines.append(f"| {room} | {a['win']:.2%} → {b['win']:.2%} | "
@@ -333,17 +350,17 @@ def write_summary(folder, run, state, results, improved):
 def main():
     p = argparse.ArgumentParser(description=__doc__)
     p.add_argument("--minutes", type=float, default=120)
-    p.add_argument("--batch-step", type=int, default=16)
+    p.add_argument("--batch-step", type=int, default=8)
     p.add_argument("--blocks", type=int, default=0, help="0 uses the time limit")
     p.add_argument("--eval-games", type=int, default=2048)
     p.add_argument("--patience", type=int, default=0)
     p.add_argument("--test-mode", action="store_true")
     p.add_argument("--pause", action="store_true")
     args = p.parse_args()
-    if not (0 < args.minutes <= 480 and 8 <= args.batch_step <= 64 and args.blocks >= 0
+    if not (0 < args.minutes <= 480 and 1 <= args.batch_step <= 64 and args.blocks >= 0
             and 2 <= args.eval_games <= 8192 and args.patience >= 0):
         p.error("训练时间或评测设置超出范围")
-    folder = ROOT / ("sequence-test" if args.test_mode else "sequence-training")
+    folder = ROOT / ("economy-test" if args.test_mode else "economy-training")
     if args.pause:
         request_pause(folder)
         return
@@ -358,7 +375,7 @@ def main():
         if state is None or state["done"]:
             run, state = init(folder, args)
         else:
-            if not state["history"] and "reason" not in state:
+            if state["last"] == state["base_batch"] and "reason" not in state:
                 state["budget"] = args.minutes * 60
                 save(run / "state.json", state)
             print(f"从第 {state['last']} 批继续，训练总时长 {state['budget']/60:g} 分钟。", flush=True)

@@ -152,7 +152,7 @@ fn tw_offset() -> usize {
     regular_len()
 }
 const LINKS:usize=24;
-const PLAN:usize=16;
+const PLAN:usize=32;
 fn plan_start()->usize { link_start()+LINKS }
 fn weights_len()->usize { plan_start()+PLAN }
 fn link_start() -> usize {
@@ -939,6 +939,11 @@ struct Row {
     multi: usize,
     searches: usize,
     changes: usize,
+    cycles: usize,
+    late_swaps: usize,
+    chains: usize,
+    interrupted: usize,
+    alternatives: usize,
     miss: usize,
     tw: usize,
     planned: usize,
@@ -980,7 +985,10 @@ fn game(net: &Model, seed: u64, mode: usize, grad: &mut [f32], trace: bool) -> R
             let t = g.turn;
             let mut refresh = 0;
             mem.buy = None;
-            let mut searched=false;
+            let mut searches=0;
+            let mut route=Route::default();
+            let mut cooldown=0;
+            let enabled=t>=5 && (mode==4 || mode==3 && net.theta[plan_start()..].iter().any(|x| *x!=0.));
             for _ in 0..200 {
                 if g.turn != t || !g.needs_action(p) {
                     break;
@@ -988,19 +996,33 @@ fn game(net: &Model, seed: u64, mode: usize, grad: &mut [f32], trace: bool) -> R
                 if g.auto_claim_buddy(p) {
                     continue;
                 }
-                let locked = mem.buy.is_some();
-                let mut a = choose(&mut g, p, net, if mode==4 {3} else {mode}, &mut rng, grad, &mut mem);
-                if !searched && !locked && t>=5 && mode>=3 && g.players[p].pending.is_empty()
-                    && matches!(a,Action::Buy(_)|Action::Sell(_)|Action::Refresh|Action::Upgrade|Action::Activate(_)|Action::EndTurn)
-                    && (mode==4 || net.theta[plan_start()..].iter().any(|x| *x!=0.)) {
-                    if let Some(selected)=branch_choice(&g,p,net,a,&mem,mode==4,&mut rng,grad) {
-                        searched=true;
-                        row.searches+=1;
-                        if selected!=a {
-                            row.changes+=1;
-                            mem.buy=None;
-                            a=selected;
-                        }
+                let mut forced=None;
+                if !route.steps.is_empty() && g.players[p].pending.is_empty() {
+                    forced=route.next(&g,p);
+                    if forced.is_none() {
+                        route=Route::default();
+                        row.interrupted+=1;
+                    }
+                }
+                let locked=mem.buy.is_some();
+                let mut a=forced.unwrap_or_else(||choose(&mut g,p,net,if mode>=3 {3} else {mode},&mut rng,grad,&mut mem));
+                let mut planned=forced.is_some();
+                if cooldown>0 {cooldown-=1;}
+                else if enabled && !planned && !locked && searches < if t>=9 {3} else {2}
+                    && g.players[p].hand_page==0 && g.players[p].pending.is_empty()
+                    && g.players[p].actions_this_turn<40
+                    && matches!(a,Action::Buy(_)|Action::Sell(_)|Action::Play{..}|Action::Refresh|Action::Upgrade|Action::Activate(_)|Action::EndTurn)
+                    && let Some((mut selected,alternative))=branch_choice(&g,p,net,a,&mem,mode==4,&mut rng,grad) {
+                    searches+=1;
+                    row.searches+=1;
+                    cooldown=1;
+                    if alternative && let Some(first)=selected.next(&g,p) {
+                        row.alternatives+=1;
+                        row.changes+=usize::from(first!=a);
+                        mem.buy=None;
+                        a=first;
+                        planned=!selected.steps.is_empty();
+                        route=selected;
                     }
                 }
                 row.n += 1;
@@ -1076,6 +1098,7 @@ fn game(net: &Model, seed: u64, mode: usize, grad: &mut [f32], trace: bool) -> R
                     log.push(json!({"turn":t,"life":pl.health+pl.armor,"gold":pl.gold,"tier":pl.tier,"action":act,"hero":pl.hero.map(name),"board":if a==Action::EndTurn{pl.board.iter().map(|m|(name(m.card),m.atk,m.hp,m.golden)).collect::<Vec<_>>()}else{vec![]}}));
                 }
                 if g.apply(p, a).is_err() {
+                    route=Route::default();
                     row.rejected += 1;
                     let fallback = if g.players[p].pending.is_empty() {
                         Action::EndTurn
@@ -1085,6 +1108,12 @@ fn game(net: &Model, seed: u64, mode: usize, grad: &mut [f32], trace: bool) -> R
                     if g.apply(p, fallback).is_err() {
                         break;
                     }
+                }
+                else if planned && route.steps.is_empty() {
+                    row.chains+=1;
+                    row.cycles+=usize::from(route.cycle);
+                    row.late_swaps+=usize::from(route.swap && !route.cycle && t>=9);
+                    route=Route::default();
                 }
                 if g.players[p].ended_turn || !g.players[p].alive {
                     break;
@@ -1130,7 +1159,9 @@ fn games_with_workers(net: &Model, start: u64, n: usize, mode: usize, workers: u
                             buf.fill(0.);
                             let row = game(net, start + i as u64, mode, &mut buf, false);
                             if mode == 2 || mode == 4 {
-                                let adv = (net.avg - utility(row.place)) / 0.5;
+                                // Paired frozen-policy result on the same opening is independent of sampled actions.
+                                let reference=game(net,start+i as u64,5,&mut [],false);
+                                let adv=(utility(reference.place)-utility(row.place))/0.5;
                                 for (d, x) in acc.iter_mut().zip(&buf) {
                                     *d += adv * x;
                                 }
@@ -1313,12 +1344,18 @@ fn main() {
             while net.batch < end {
                 let start = arena + net.batch as u64 * BATCH as u64;
                 let (rows, grad) = games(&net, start, BATCH, 4);
+                assert!(rows.iter().all(|r| r.rejected==0), "illegal training action");
+                println!("routes {} {} {} {} {} {} {}",rows.iter().map(|r|r.searches).sum::<usize>(),
+                    rows.iter().map(|r|r.alternatives).sum::<usize>(),rows.iter().map(|r|r.chains).sum::<usize>(),
+                    rows.iter().map(|r|r.cycles).sum::<usize>(), rows.iter().map(|r|r.late_swaps).sum::<usize>(),
+                    rows.iter().map(|r|r.interrupted).sum::<usize>(),rows.iter().map(|r|r.rejected).sum::<usize>());
                 net.update(
                     &grad,
                     rows.iter().map(|r| utility(r.place)).sum::<f32>() / rows.len() as f32,
                 );
                 if net.batch % save_every == 0 || net.batch == end {
                     net.save();
+                    if args.iter().any(|a|a=="--skip-dev") {continue;}
                     let (val, _) = games_with_workers(&net, development, 1024, 3, 1);
                     println!(
                         "{} | {:.5} | {:.5} | {} | {} | {:.1}s",
