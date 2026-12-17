@@ -546,6 +546,8 @@ fn engine_id(card: taverngym::cards::CardId) -> &'static str {
     d.id.strip_suffix("_G").unwrap_or(&d.id)
 }
 fn growth_bonus(g: &Game, p: usize, card: taverngym::cards::CardId, style: u8, owned: bool) -> f32 {
+    #[cfg(specialist_league)]
+    if style >= 10 { return specialty(g,p,card,style,owned); }
     if style < 2 || g.turn < 4 { return 0.; }
     let s = &g.players[p];
     let def = db().get(card);
@@ -957,9 +959,14 @@ struct Row {
     empty: usize,
     limit: usize,
     spare: usize,
+    #[cfg(specialist_league)]
+    #[serde(skip_serializing_if="Vec::is_empty")]
+    rivals: Vec<[usize;6]>,
     boards: Vec<[i64; 5]>,
 }
 include!("branches.rs");
+#[cfg(specialist_league)]
+include!("specialists.rs");
 fn game(net: &Model, seed: u64, mode: usize, grad: &mut [f32], trace: bool) -> Row {
     let p = seed as usize % 8;
     let mut g = Game::new(seed, RulesConfig::default());
@@ -1122,6 +1129,8 @@ fn game(net: &Model, seed: u64, mode: usize, grad: &mut [f32], trace: bool) -> R
         }
     }
     assert!(g.is_over() && g.stopped_reason.is_none(), "seed {seed}");
+    #[cfg(specialist_league)]
+    if SPECIALISTS.get().is_some() && mode==3 {row.rivals=rival_rows(&g,p,seed);}
     row.opening = mem.opening.take();
     row.place = g.players[p].placement;
     assert!((1..=8).contains(&row.place));
@@ -1189,6 +1198,8 @@ fn mean(r: &[Row]) -> f32 {
 }
 static LEAGUE: std::sync::OnceLock<Vec<Model>> = std::sync::OnceLock::new();
 fn opponent(g: &mut Game, j: usize, rel: usize, seed: u64) {
+    #[cfg(specialist_league)]
+    if let Some(net)=SPECIALISTS.get(){return specialist_turn(g,j,rel,seed,net);}
     let Some(pool) = LEAGUE.get() else {
         bot::play_turn(g, j);
         return;
@@ -1246,6 +1257,18 @@ fn main() {
             "ranker train END_BATCH [checkpoint] [--league] | eval MODEL_OR_base START N OUT [--league] | trace MODEL SEED [--league]"
         );
         return;
+    }
+    if args.iter().any(|a|a=="--specialists") {
+        #[cfg(not(specialist_league))]
+        panic!("specialist league requires league.exe");
+        #[cfg(specialist_league)] {
+            for &cid in CORES.iter().chain(SUPPORT.iter()).flat_map(|cards|cards.iter()) {
+                assert!(db().find(cid).is_some(), "missing specialist card {cid}");
+            }
+            let frozen=Model::load("models/growth-b3752.json");
+            assert_eq!(frozen.batch,3752);
+            assert!(SPECIALISTS.set(frozen).is_ok());
+        }
     }
     for switch in &args {
         match switch.as_str() {

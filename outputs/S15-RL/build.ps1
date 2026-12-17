@@ -9,6 +9,8 @@ foreach ($crate in "serde","serde_json","taverngym") {
 }
 Push-Location -LiteralPath $PSScriptRoot
 try {
+    & rustc @flags --cfg specialist_league "sequence.rs" -o "league.exe"
+    if ($LASTEXITCODE -ne 0) { throw "Build failed for league" }
     foreach ($name in "sequence","score_synergy","score_live") {
         $output = if ($name -eq "sequence") { "economy.exe" } else { "$name.exe" }
         $extra = @()

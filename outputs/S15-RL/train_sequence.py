@@ -22,6 +22,46 @@ COMMON = ("--trained-rivals", "--growth-test=2", "--upgrade", "--guard", "--time
 ROOMS = {"历史时空桌": (), "混合成长桌": ("--growth-rivals=2",)}
 DEV = ("--growth-rivals=1",)
 MAX_BATCH = 100_000
+SPECIALISTS = False
+PAUSE_NAME = "酒馆战棋 · 暂停连续训练"
+SEATS = ("圣盾磁力", "畸变神明", "回合结束龙", "亡灵挤爆", "低费海盗", "自伤恶魔", "关键词元素")
+TRIBES = ("野兽", "恶魔", "龙", "元素", "机械", "鱼人", "海盗", "野猪人", "亡灵", "畸变怪")
+GUIDE_ROOM = "七位攻略陪练"
+
+
+def configure_league():
+    global SPECIALISTS, EXE, START, ROOMS, DEV, PAUSE_NAME
+    SPECIALISTS = True
+    PAUSE_NAME = "酒馆战棋 · 暂停七席训练"
+    EXE = ROOT / "league.exe"
+    START = ROOT / "models/growth-b3752.json"
+    DEV = ("--growth-rivals=1", "--specialists")
+    ROOMS = {GUIDE_ROOM: DEV, "历史混合对照": ("--growth-rivals=2",)}
+
+
+def validate_table(rows):
+    for row in rows:
+        opponents = row.get("rivals", [])
+        if (sorted(r[0] for r in opponents) != list(range(7)) or
+                sorted([row["place"]] + [r[2] for r in opponents]) != list(range(1,9)) or
+                any(not 0 <= r[1] < len(TRIBES) for r in opponents)):
+            raise ValueError("七席对手或名次记录不完整。")
+
+
+def describe_seats(rows):
+    from collections import Counter
+    validate_table(rows)
+    lines = ["", "## 七个陪练席位", "", "偏好可随开放种族与来牌切换。末轮方向按最终场面估计，含核心牌不等于完整成型。", "",
+             "| 首选路线 | 最常见终盘方向 | 含对应核心 | 平均名次 | 吃鸡率 | 前四率 |",
+             "| --- | --- | --- | --- | --- | --- |"]
+    for i, label in enumerate(SEATS):
+        sample = [r for row in rows for r in row["rivals"] if r[0] == i]
+        direction = Counter(r[1] for r in sample).most_common(1)[0][0]
+        lines.append(f"| {label} | {TRIBES[direction]} | {stats.mean(r[4]>0 for r in sample):.1%} | "
+                     f"{stats.mean(r[2] for r in sample):.2f} | {stats.mean(r[2]==1 for r in sample):.1%} | "
+                     f"{stats.mean(r[2]<=4 for r in sample):.1%} |")
+    return lines
+
 
 
 MIRRORED = {"state.json", "active.json", "current.json"}
@@ -65,7 +105,7 @@ def lock(folder):
         try:
             msvcrt.locking(handle.fileno(), msvcrt.LK_NBLCK, 1)
         except OSError:
-            raise SystemExit("已有训练在运行。要停下，请双击桌面上的「酒馆战棋 · 暂停连续训练」。") from None
+            raise SystemExit("已有训练在运行，请先用对应的暂停按钮停止，避免同时运行两套训练。") from None
         yield
 
 
@@ -98,6 +138,8 @@ def evaluate(run, model, seed, games, label, flags):
     else:
         path_data = load(path)
         verify_rows(path_data, seed, games)
+    if "--specialists" in flags:
+        validate_table(path_data)
     return path_data
 
 
@@ -153,6 +195,8 @@ def init(folder, args):
     run = folder / f"run-{time.strftime('%Y%m%d-%H%M%S')}-{session_id:08x}"
     (run / "models").mkdir(parents=True)
     shutil.copyfile(initial, run / "models/base.json")
+    if SPECIALISTS:
+        shutil.copyfile(START, run / "models" / START.name)
     for rival in RIVALS:
         name = f"timewarp-b{rival:04d}.json"
         shutil.copyfile(ROOT / "models" / name, run / "models" / name)
@@ -250,9 +294,17 @@ def train(folder, run, state):
 
     def persist():
         state["seconds"] = spent + time.monotonic() - started
+        if SPECIALISTS:
+            best_so_far = state.get("best") or {}
+            progress = (f"七席攻略陪练 · 第 {state['last']} 批，已训练 {(state['last'] - state['base_batch'])*256:,} 局。\n"
+                        f"已用 {state['seconds']/60:.1f} 分钟，计划 {state['budget']/60:g} 分钟，独立复测另计。\n"
+                        f"开发桌最佳批次 {best_so_far.get('batch','待评测')}。通过复测才会更换下轮起点。\n"
+                        f"本次目录 {run.name}。\n")
+            durable_write(folder / "最近进度.txt",progress.encode("utf8"))
         save(state_file, state)
 
-    print(f"经济循环与换怪 | 起点 {state['source']} | 每批存档，每 {state['step']} 批评测 | 目标 {state['budget']/60:g} 分钟", flush=True)
+    title = "七席攻略陪练" if SPECIALISTS else "经济循环与换怪"
+    print(f"{title} | 起点 {state['source']} | 每批存档，每 {state['step']} 批评测 | 目标 {state['budget']/60:g} 分钟", flush=True)
     if "dev_base" not in state:
         print("正在测起点，完成后自动开始训练。", flush=True)
         state["dev_base"] = dev_loss(evaluate(run, "models/base.json", dev_seed, dev_size, "dev-base", DEV))
@@ -341,7 +393,7 @@ def write_summary(folder, run, state, results, improved):
     if state["test"]:
         verdict = "流程测试，未更换正式存档"
     lines = [
-        "# 第四阶段 · 经济循环与换怪训练摘要", "",
+        ("# 七席攻略陪练训练摘要" if SPECIALISTS else "# 第四阶段 · 经济循环与换怪训练摘要"), "",
         f"- 结果 {verdict}",
         f"- 训练 {(state['last'] - state['base_batch']) * 256:,} 局，用时约 {state['seconds'] / 60:.1f} 分钟。{state['reason']}。",
         f"- 起始存档 {state['source']}，候选第 {best['batch']} 批",
@@ -370,6 +422,9 @@ def write_summary(folder, run, state, results, improved):
     for room, row in results.items():
         a,b = row["base"],row["candidate"]
         lines.append(f"- {room}，第10回合 {a['r10']} → {b['r10']}，第12回合 {a['r12']} → {b['r12']}，第14回合 {a['r14']} → {b['r14']}，吃鸡率 {a['win']:.2%} → {b['win']:.2%}")
+    if SPECIALISTS:
+        lines.extend(describe_seats(load(run / "eval-0-candidate.json")))
+        lines.append("训练只更新主模型的路线评分参数。陪练使用固定存档，攻略规则不进入主模型。对照桌不使用攻略。")
     lines.extend(["", f"完整记录目录 {run.name}。以上均为本地模拟结果。"])
     content = "\n".join(lines) + "\n"
     (run / "summary.md").write_text(content, encoding="utf8")
@@ -387,12 +442,16 @@ def main():
     p.add_argument("--eval-games", type=int, default=2048)
     p.add_argument("--patience", type=int, default=0)
     p.add_argument("--test-mode", action="store_true")
+    p.add_argument("--specialists", action="store_true")
     p.add_argument("--pause", action="store_true")
     args = p.parse_args()
     if not (0 < args.minutes <= 480 and 1 <= args.batch_step <= 64 and args.blocks >= 0
             and 2 <= args.eval_games <= 8192 and args.patience >= 0):
         p.error("训练时间或评测设置超出范围")
     folder = ROOT / ("economy-test" if args.test_mode else "economy-training")
+    if args.specialists:
+        configure_league()
+        folder = ROOT / ("league-test" if args.test_mode else "league-training")
     if args.pause:
         request_pause(folder)
         return
@@ -401,7 +460,7 @@ def main():
     (ROOT / "local-training").mkdir(exist_ok=True)
     with lock(ROOT / "local-training"), lock(folder):
         (folder / "pause.flag").unlink(missing_ok=True)
-        print("训练窗口可以最小化。需要暂停请双击桌面「酒馆战棋 · 暂停连续训练」。", flush=True)
+        print(f"训练窗口可以最小化。需要暂停请双击桌面「{PAUSE_NAME}」。", flush=True)
         run = folder / load(active)["run"] if has_record(active) else None
         state = load(run / "state.json") if run else None
         if state is None or state["done"]:

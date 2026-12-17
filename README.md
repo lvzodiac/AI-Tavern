@@ -8,7 +8,33 @@ Windows 本地酒馆战棋策略实验。当前训练入口位于 outputs/S15-RL
 
     ./build.ps1 -Deps C:/AutoTavern/target/release/deps
 
-## 本地训练
+## 七席攻略陪练
+
+在 outputs/S15-RL 运行以下命令，首次用 3752 开始。桌面上的「七席训练2小时」「七席训练6小时」「暂停七席训练」分别对应下面三条命令。新电脑构建后也可直接运行命令。
+
+    ./sequence.cmd --specialists --minutes 120 --batch-step 8
+    ./sequence.cmd --specialists --minutes 360 --batch-step 8
+    ./sequence.cmd --specialists --pause
+
+只启动一个训练窗口。暂停在本批或本次评测结束后生效。重新点训练会接着未结束的任务跑，沿用原时间预算。独立复测时间另计。进度看 league-training/最近进度.txt，完成后看 league-training/训练摘要.md。每批保存一次，运行时不需要联网。测试命令只写入 league-test。
+
+    ./sequence.cmd --specialists --test-mode --blocks 1 --batch-step 2 --eval-games 96
+
+七席使用同一份冻结的 3752 基础权重与七套不同决策规则，座次轮换，各自从正常商店、手牌和发现里选牌。参考[炉指导的九张一图流](https://news.17173.com/content/12142026/221325761.shtml)与[终盘样本](https://www.battlebytes.net/comps/)，按 [37.2.2](https://hs.blizzard.cn/news/24323167/index.html) 的本地卡库校验卡牌。攻略中的部分组合转为条件加分、购买优先级和首攻调整。阵容依赖未开放或来牌不足时可转型，备选包含鱼人、野猪人、野兽。
+
+| 首选 | 陪练关注的联动 |
+| --- | --- |
+| 圣盾磁力 | 硬锤英雄与磁力，星元自动机与原型构筑机 |
+| 畸变神明 | 触手和复生增加召唤频率，软泥配合弃牌，疑之影利用手牌流入 |
+| 回合结束龙 | 虚空幼龙、达卡莱和高效机师，也考虑悬赏令法术 |
+| 亡灵挤爆 | 冬拥食尸鬼、鹦鹉、瑞文和溢出召唤收益 |
+| 低费海盗 | 自由斗士、佩吉、低价法术和悬赏令 |
+| 自伤恶魔 | 审判官、伤害回溯、提克迪奥斯和吞食 |
+| 关键词元素 | 额外关键词、决斗者、观潮和酒馆元素成长 |
+
+specialists.rs 只编入 league.exe。每局只有主座位学习，攻略不进入主座位的输入、奖励或梯度。主模型沿用原有基础策略和成长加分，仅调整路线评分的 32 个参数。主座训练使用原八步推演，实战悬浮窗的额外下一回合试算不参与梯度更新。开发桌使用攻略陪练，复测用新种子对比攻略桌和历史混合桌。通过原有门槛才会更新 league-training/current.json，不更改旧任务和悬浮窗。
+
+## 原版连续训练
 
 在 outputs/S15-RL 打开终端。每次启动只选一条命令。
 
