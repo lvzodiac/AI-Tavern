@@ -24,14 +24,39 @@ DEV = ("--growth-rivals=1",)
 MAX_BATCH = 100_000
 
 
+MIRRORED = {"state.json", "active.json", "current.json"}
+
+
 def load(path):
-    return json.loads(path.read_text(encoding="utf8"))
+    try:
+        return json.loads(path.read_text(encoding="utf8"))
+    except (ValueError, FileNotFoundError):
+        backup = path.with_suffix(".backup.json")
+        if path.name not in MIRRORED or not backup.is_file():
+            raise
+        data = json.loads(backup.read_text(encoding="utf8"))
+        print(f"{path.name} 损坏，已读取备用副本。", flush=True)
+        return data
+
+
+def durable_write(path, data):
+    part = path.with_suffix(".tmp")
+    with part.open("wb") as handle:
+        handle.write(data)
+        handle.flush()
+        os.fsync(handle.fileno())
+    part.replace(path)
 
 
 def save(path, value):
-    part = path.with_suffix(".tmp")
-    part.write_text(json.dumps(value, ensure_ascii=False, indent=2) + "\n", encoding="utf8")
-    part.replace(path)
+    data = (json.dumps(value, ensure_ascii=False, indent=2) + "\n").encode("utf8")
+    durable_write(path, data)
+    if path.name in MIRRORED:
+        durable_write(path.with_suffix(".backup.json"), data)
+
+
+def has_record(path):
+    return path.exists() or path.with_suffix(".backup.json").exists()
 
 
 @contextmanager
@@ -53,6 +78,8 @@ def call(run, *arguments):
         handle.write(lines)
         if result.returncode:
             handle.write(f"\n{executable.name} {arguments[0]} exit={result.returncode}\n")
+        handle.flush()
+        os.fsync(handle.fileno())
     if result.returncode:
         raise RuntimeError(f"模拟器退出码 {result.returncode}。详情见 {run / 'run.log'}")
     return lines
@@ -63,6 +90,8 @@ def evaluate(run, model, seed, games, label, flags):
     if not path.exists():
         part = path.with_suffix(".writing")
         call(run, "eval", model, seed, games, part, *COMMON, *flags)
+        with part.open("r+b") as handle:
+            os.fsync(handle.fileno())
         path_data = load(part)
         verify_rows(path_data, seed, games)
         part.replace(path)
@@ -115,7 +144,7 @@ def compare(base, candidate):
 
 def init(folder, args):
     current = folder / "current.json"
-    initial = Path(load(current)["model"]) if current.exists() else START
+    initial = Path(load(current)["model"]) if has_record(current) else START
     batch = load(initial)["batch"]
     if batch + args.batch_step > MAX_BATCH:
         raise RuntimeError("当前训练器已到批次上限，旧存档仍可使用。")
@@ -193,6 +222,9 @@ def run_batch(run, state):
             if metrics["rejected"]:
                 raise RuntimeError("出现非法动作，请查看 run.log")
     before = load(run / start_model)["theta"]
+    # Commit the model to disk before advancing either progress file.
+    with (run / model).open("r+b") as handle:
+        os.fsync(handle.fileno())
     saved = load(run / model)
     after = saved["theta"]
     frozen = len(after) - PLAN_SIZE
@@ -370,12 +402,12 @@ def main():
     with lock(ROOT / "local-training"), lock(folder):
         (folder / "pause.flag").unlink(missing_ok=True)
         print("训练窗口可以最小化。需要暂停请双击桌面「酒馆战棋 · 暂停连续训练」。", flush=True)
-        run = folder / load(active)["run"] if active.exists() else None
+        run = folder / load(active)["run"] if has_record(active) else None
         state = load(run / "state.json") if run else None
         if state is None or state["done"]:
             run, state = init(folder, args)
         else:
-            if state["last"] == state["base_batch"] and "reason" not in state:
+            if state.pop("restore_duration", False) or (state["last"] == state["base_batch"] and "reason" not in state):
                 state["budget"] = args.minutes * 60
                 save(run / "state.json", state)
             print(f"从第 {state['last']} 批继续，训练总时长 {state['budget']/60:g} 分钟。", flush=True)
