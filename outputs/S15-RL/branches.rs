@@ -242,7 +242,8 @@ fn simulate(
     base: bool,
     seed: u64,
     before: [f32; 4],
-) -> Option<[f32; PLAN]> {
+    first_target: Option<u32>,
+) -> Option<([f32; PLAN], Game)> {
     let mut copy = g.clone();
     copy.rng = Rng::new(seed);
     let mut policy_rng = Rng::new(seed ^ 0x928357);
@@ -265,12 +266,18 @@ fn simulate(
         } else {
             choose(&mut copy, p, net, 3, &mut policy_rng, &mut [], &mut memory)
         };
+        let initial = first.is_none();
         first.get_or_insert(next);
         if next == Action::EndTurn {
             break;
         }
         let gold = copy.players[p].gold;
         copy.apply(p, next).ok()?;
+        if initial && let Some(eid) = first_target {
+            let Pending::Target {options, ..} = copy.players[p].pending.last()? else { return None };
+            let idx = options.iter().position(|&id| id == eid)?;
+            copy.apply(p, Action::Choose(idx)).ok()?;
+        }
         earned += (copy.players[p].gold - gold).max(0) as f32;
         activated += f32::from(matches!(next, Action::Activate(_)));
     }
@@ -335,7 +342,7 @@ fn simulate(
     for v in &mut x {
         *v = v.clamp(-2., 2.);
     }
-    Some(x)
+    Some((x,copy))
 }
 
 fn branch_choice(
@@ -356,7 +363,7 @@ fn branch_choice(
     let before = board_metrics(g, p);
     let mut scored = Vec::new();
     for (i, route) in candidates.into_iter().enumerate() {
-        let Some(x) = simulate(g, p, net, mem, route.clone(), i == 0, seed, before) else {
+        let Some((x,_)) = simulate(g, p, net, mem, route.clone(), i == 0, seed, before, None) else {
             if i == 0 {
                 return None;
             }

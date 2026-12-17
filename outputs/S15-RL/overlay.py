@@ -1,6 +1,7 @@
 from pathlib import Path
 import json,re,time,subprocess,threading,queue,sys,os
 from collections import defaultdict
+from live_state import Recruit, label, number
 ROOT=Path(__file__).resolve().parent
 LOG=Path('D:/Hearthstone/Logs')
 AUDIT=ROOT/'local-training'/'human-review'
@@ -11,43 +12,72 @@ class Brain:
   path=ROOT/'models/growth-b3752.json'
   exe='score_live.exe'
   self.proc=subprocess.Popen([str(ROOT/exe),str(path)],stdin=subprocess.PIPE,stdout=subprocess.PIPE,creationflags=subprocess.CREATE_NO_WINDOW,encoding='utf8')
-  self.batch=json.loads(self.proc.stdout.readline())['batch']
+  init=json.loads(self.proc.stdout.readline())
+  self.batch=init['batch'];self.meta=init['cards']
+  self.gods={str(v['dbf']):k for k,v in self.meta.items() if k.startswith('BGFYM_')}
  def score(self,**data):
   self.proc.stdin.write(json.dumps(data)+'\n');self.proc.stdin.flush()
   return json.loads(self.proc.stdout.readline())
  def close(self):
   self.proc.stdin.close();self.proc.wait(timeout=3)
-FUSION='BG37_Giant_911'
-ADVENTURER='BG37_035'
+
 
 class Parser:
  def __init__(self):
   self.route=None;self.plan_note=None
+  self.active=set();self.ids={};self.global_tags={};self.bob=None;self.tier=1
+  self.life_turn=0;self.prev_life=0;self.lost=False;self.snapshot=None;self.choice_scores=[]
+  self.opponents=[];self.fight_turn=None;self.recycle=None;self.previous_target=None
   self.tags=defaultdict(dict);self.owner=None;self.turn=0;self.clear();self.step='';self.action_callback=None
   self.ent=None;self.resources=defaultdict(dict);self.player=None;self.bg=False
  def clear(self):
   self.source='';self.options=[];self.choice=[];self.mode='';self.last=None
+ def update_tag(self,e,key,v):
+  self.tags[e][key]=v
+  if key.startswith('BACON_GLOBAL_OLD_GOD_'):self.global_tags[key]=v
+  if key=='ZONE':
+   if v in ('HAND','PLAY'):self.active.add(e)
+   else:self.active.discard(e)
+ def opponent(self):
+  if not self.bob or self.fight_turn==self.turn:return
+  self.fight_turn=self.turn
+  cards=[]
+  for e in self.active:
+   t=self.tags[e]
+   if t.get('ZONE')!='PLAY' or t.get('CARDTYPE')!='MINION' or t.get('CONTROLLER')!=self.bob or not self.ids.get(e):continue
+   pos=number(t,'ZONE_POSITION',0)
+   if pos>0:cards.append(dict(eid=e,id=self.ids[e],pos=pos,zone='opponent',atk=number(t,'ATK'),hp=number(t,'HEALTH'),buffs=[k for k in ('DIVINE_SHIELD','WINDFURY','TAUNT','REBORN','VENOMOUS') if t.get(k)=='1']))
+  if 1<=len(cards)<=7:
+   self.opponents=(self.opponents+[sorted(cards,key=lambda a:a['pos'])])[-3:]
  def feed(self,l):
   if 'GameState.' not in l:return
   kind,_,l=l.partition('() - ');l=l.strip()
+  if kind.endswith('DebugPrintPower') and l.startswith('BLOCK_START BlockType=ATTACK') and self.turn%2==0:
+   self.opponent()
   if kind.endswith('DebugPrintPower') and l.startswith('BLOCK_START BlockType=PLAY'):
    m=ENT.search(l)
    if m:
     name,eid,zone,pos,cid,player=m.groups()
     if self.owner and player==self.owner:
      target_match=ENT.search(l.partition('Target=')[2])
-     target=target_match[1] if target_match else ''
+     target=target_match[1] if target_match and target_match[5] else ''
      action=None
      if zone=='HAND':action='play_card'
-     elif zone=='PLAY' and int(pos) and cid in (FUSION,ADVENTURER):action='activate'
+     elif self.tags[int(eid)].get('CARDTYPE')=='HERO_POWER':action='hero_power'
+     elif zone=='PLAY' and int(pos) and (self.tags[int(eid)].get('HAS_ACTIVATE_POWER')=='1' or self.tags[int(eid)].get('INTERACTABLE_OBJECT')=='1'):action='activate'
      elif 'DragBuy' in cid:action='buy'
      elif 'DragSell' in cid:action='sell'
      elif 'Reroll' in cid:action='refresh'
      elif 'TechUp' in cid:action='upgrade'
      elif 'LockAll' in cid:action='freeze'
-     elif 'HERO' in cid.upper() and cid.lower().endswith('p'):action='hero_power'
+
+     if action=='hero_power':
+      self.previous_target=int(target_match[2]) if target_match else None
      if action and self.action_callback:
       self.action_callback(action,name,target,cid,int(eid),int(target_match[2]) if target_match else None)
+     if self.recycle and action:self.recycle=None
+     if self.route and action=='play_card' and self.route['cycle'] and self.route['steps'][0]==['play_card',int(eid)]:
+      self.recycle=(int(eid),cid)
      if self.route:
       subject=int(target_match[2]) if target_match and action in ('buy','sell') else int(eid)
       if self.route['steps'][0]==[action,subject] and len(self.route['steps'])>1:
@@ -61,34 +91,42 @@ class Parser:
    if l.startswith(('FULL_ENTITY','SHOW_ENTITY','CHANGE_ENTITY','Player EntityID')):
     m=re.search(r'(?:\bID=|Entity=| id=)(\d+)',l)
     self.ent=int(m[1]) if m else None
+    if self.ent and (card:=re.search(r'CardID=(\w+)',l)):self.ids[self.ent]=card[1]
     return
+   if l.startswith('tag=BACON_GLOBAL_OLD_GOD_') and (m:=TAG.match(l)):
+    self.global_tags[m[1]]=m[2]
    if l.startswith('tag=') and self.ent:
-    if m:=TAG.match(l):self.tags[self.ent][m[1]]=m[2]
+    if m:=TAG.match(l):self.update_tag(self.ent,m[1],m[2])
    if l.startswith('TAG_CHANGE Entity=') and (m:=TAG.search(l)):
     key,v=m.groups();who=l[18:m.start()].strip()
     if who=='GameEntity':
-     if key=='TURN':self.turn=int(v);self.route=None
+     if key=='TURN':self.turn=int(v);self.route=None;self.recycle=None;self.previous_target=None
      if key=='STEP':
       self.step=v
       if v!='MAIN_ACTION':self.clear();self.route=None
      if key=='STATE' and v=='COMPLETE':self.clear();self.step='FINAL_GAMEOVER'
-    elif who.isdigit():self.tags[int(who)][key]=v
-    elif z:=re.search(r' id=(\d+)',who):self.tags[int(z[1])][key]=v
-    elif key in ('RESOURCES','RESOURCES_USED','TEMP_RESOURCES','TURN','PLAYER_TECH_LEVEL','CURRENT_PLAYER') and v.isdigit():
+    elif who.isdigit():self.update_tag(int(who),key,v)
+    elif z:=re.search(r' id=(\d+)',who):self.update_tag(int(z[1]),key,v)
+    elif key in ('RESOURCES','RESOURCES_USED','TEMP_RESOURCES','TURN','PLAYER_TECH_LEVEL','CURRENT_PLAYER','BACON_OLD_GOD_ATTACK','BACON_OLD_GOD_HEALTH') and v.isdigit():
      self.resources[who][key]=int(v)
      if key=='TURN' and self.turn%2:self.player=who
      if key=='RESOURCES' and self.turn==1 and self.step=='MAIN_START':self.player=who
-  elif kind.endswith(('SendOption','SendChoices','SendChoice')):self.clear()
+  elif kind.endswith(('SendOption','SendChoices','SendChoice')):
+   if 'm_chosenEntities[' in l and (m:=ENT.search(l)) and self.action_callback:
+    self.action_callback('choice',m[1],'',m[5],int(m[2]),None)
+   self.clear()
   elif kind.endswith(('DebugPrintOptions','DebugPrintEntityChoices')):
    if l.startswith('id='):
     self.clear();self.mode='choice' if 'ChoiceType=' in l else 'normal'
     self.mull='MULLIGAN' in l
+    if self.mode=='choice':self.route=None
     return
    if l.startswith('option '):self.last=None
    m=ENT.search(l)
    if not m:return
    name,eid,z,pos,cid,p=m.groups()
    if not cid:return
+   self.ids.setdefault(int(eid),cid)
    if l.startswith('Source='):
     self.source=cid
     return
@@ -101,14 +139,16 @@ class Parser:
      return
     elif z in ('PLAY','HAND') and tags.get('ZONE')==z and int(tags.get('ZONE_POSITION','0'))>0:
      pos=tags['ZONE_POSITION']
-   item=dict(name=name,eid=int(eid),zone=z,pos=int(pos),id=cid,p=p,ok=' error=NONE' in l,cap=' error=REQ_MINION_CAP ' in l,targets=[])
+   item=dict(short='error=REQ_ENOUGH_MANA ' in l,attack='REQ_ATTACKER_CAN_ATTACK' in l,targeted=False,name=name,eid=int(eid),zone=z,pos=int(pos),id=cid,p=p,ok=' error=NONE' in l,cap=' error=REQ_MINION_CAP ' in l,targets=[])
    if l.startswith('Entities['):self.choice.append(item)
    elif l.startswith('option '):
     self.options.append(item);self.last=item
     if 'BaconShop' in cid and 'Reroll' in cid:self.owner=p;self.bg=True
-   elif l.startswith('target ') and self.last and item['ok']:self.last['targets'].append(item)
+   elif l.startswith('target ') and self.last:
+    self.last['targeted']=True
+    if item['ok']:self.last['targets'].append(item)
  def advise(self,brain):
-  self.expected_ids=None;self.plan_note=None
+  self.expected_ids=None;self.plan_note=None;self.snapshot=None;self.choice_scores=[];self.trial=None
   if self.step.startswith('FINAL'):return '对局结束','等待下一局',''
   if self.mode=='choice' and self.choice:
    self.route=None
@@ -119,86 +159,37 @@ class Parser:
      return '英雄参考 · '+pick['name'],'按初始护甲保血，技能搭配需手判','开局'
     return '选英雄 · 请手选','等待完整护甲信息',''
    if not self.bg:return '等待酒馆对局','',''
-   cards=[dict(c,zone='choice',atk=None,hp=None) for c in self.choice]
-   out=brain.score(turn=max(1,(self.turn+1)//2),tier=1,gold=0,price=0,life=30,cards=cards)
-   if self.source=='BG34_BlackMarket':
-    res=self.resources.get(self.player,{})
-    budget=res.get('RESOURCES',0)-res.get('RESOURCES_USED',0)
-    available=[c for c in cards if int(self.tags[c['eid']].get('COST','999'))<=budget]
-    scores={v[0]:v[1] for v in out['scores']} if out else {}
-    candidates=[c for c in available if c['eid'] in scores or c['id']==FUSION]
-    if candidates:
-     pick=max(candidates,key=lambda c:(c['id']==FUSION,scores.get(c['eid'],0)))
-     reason='规则 · 优先同族发现' if pick['id']==FUSION else '模型 · 仅比较可负担随从'
-     return '时空扭曲 · '+pick['name'],reason,f'剩余 {budget} 枚 · 未评估法术组合'
-    if len(available)==1:return '时空扭曲 · '+available[0]['name'],'仅此项费用符合',''
-    return '时空扭曲 · 请手选','可选项缺少随从评分',''
-   if out and len(out['scores'])==len(cards):
-    pick=max(out['scores'],key=lambda v:v[1])[0]
-    return '选　'+next(c['name'] for c in cards if c['eid']==pick),'模型参考 · 仅比较随从单卡','发现'
-   return '特殊选择 · 请手选','选完自动跟进',''
+   return Recruit(self,brain).discovery(brain)
   if not self.options or not self.owner or self.step!='MAIN_ACTION':
    return ('战斗中' if self.bg and self.turn and self.turn%2==0 else '等待招募信息'),'请在炉石中操作',''
-  own=self.owner;buttons={};items={};hero=None
-  for a in self.options:
-   cid=a['id']
-   if a['p']==own and a['pos']==0:
-    if 'Reroll' in cid:buttons['roll']=a
-    if 'TechUp' in cid:buttons['up']=a
-    if 'LockAll' in cid:buttons['freeze']=a
-    if 'DragSell' in cid:buttons['sell']=a
-    if 'HERO' in cid.upper() and 'ATTACK' not in cid:
-     if self.tags[a['eid']].get('CARDTYPE')=='HERO':hero=a
-     elif a['ok'] and cid.lower().endswith('p'):buttons['skill']=a
-   if not a['pos'] or a['zone'] not in ('PLAY','HAND'):continue
-   zone=('board' if a['zone']=='PLAY' else 'hand') if a['p']==own else 'shop'
-   if zone=='shop' and a['zone']!='PLAY':continue
-   if a['eid'] in items:continue
-   t=self.tags[a['eid']]
-   def val(k):return int(t[k]) if t.get(k,'').isdigit() else None
-   items[a['eid']]=dict(a,zone=zone,atk=val('ATK'),hp=val('HEALTH'))
-  for v in buttons.get('sell',{}).get('targets',[]):
-   if v['p']==own and v['zone']=='PLAY' and v['pos']:
-    t=self.tags[v['eid']]
-    items[v['eid']]=dict(v,zone='board',atk=int(t['ATK']) if t.get('ATK','').isdigit() else None,hp=int(t['HEALTH']) if t.get('HEALTH','').isdigit() else None)
+  state=Recruit(self,brain)
+  own=self.owner;items=state.items;buttons=state.buttons;legal=state.legal
   if 'roll' not in buttons:return '等待商店更新','特殊阶段请手选',''
-  def legal(k):return k in buttons and buttons[k]['ok']
-  def tag(a,key,default):
-   v=self.tags[a['eid']].get(key) if a else None
-   return int(v) if v and v.isdigit() else default
-  turn=(self.turn+1)//2
-  res=self.resources.get(self.player,{})
-  gold=res.get('RESOURCES',0)-res.get('RESOURCES_USED',0)+res.get('TEMP_RESOURCES',0)
-  up=buttons.get('up');u=re.search('TechUp0?([2-7])',up['id']) if up else None
-  tier=int(u[1])-1 if u else res.get('PLAYER_TECH_LEVEL',6)
-  price=tag(up,'COST',gold)
-  life=tag(hero,'HEALTH',30)-tag(hero,'DAMAGE',0)+tag(hero,'ARMOR',0)
-  cards=list(items.values())
-  board,hand,shop=([a for a in cards if a['zone']==zone] for zone in ('board','hand','shop'))
-  status=f'第 {turn} 回合    ·    {tier} 本    ·    场上 {len(board)}    ·    手牌 {len(hand)}'
-  if not 1<=tier<=7 or len(board)>7 or not turn or not self.turn%2:return '正在同步','等下一次商店更新',''
-  if any('Giant_' in a['id'] or 'PreMadeChamp' in a['id'] for a in shop):return '时空扭曲 · 请手选','特殊商店暂不报价',status
-  # Legal targets are listed in Power.log as option targets, even when they are
-  # absent from the ordinary board/shop options. Include them in scoring.
-  present={a['eid'] for a in cards}
-  for option in self.options:
-   for t in option['targets']:
-    if t['eid'] in present or t['zone']!='PLAY' or not t['pos']:continue
-    tags=self.tags[t['eid']]
-    def target_stat(key):return int(tags[key]) if tags.get(key,'').isdigit() else None
-    tzone='board' if t['p']==own else 'shop'
-    cards.append(dict(t,zone=tzone,atk=target_stat('ATK'),hp=target_stat('HEALTH')))
-    present.add(t['eid'])
-  allowed={v['eid'] for a in self.options if a['ok'] and 'DragBuy' in a['id'] for v in a['targets']}
-  sellable={v['eid'] for a in self.options if a['ok'] and 'DragSell' in a['id'] for v in a['targets']}
-  for c in cards:c['buffs']=[k for k in ('DIVINE_SHIELD','WINDFURY','REBORN','VENOMOUS') if tag(c,k,0)]
-  ready=turn>=5 and len(cards)==len(items) and 'RESOURCES' in res and bool(board) and gold>=0
-  out=brain.score(turn=turn,tier=tier,gold=max(0,gold),price=max(0,price),life=life,cards=cards,plan=ready)
+  board,hand,shop=state.board,state.hand,state.shop
+  allowed,sellable=state.buy,state.sell
+  gold,tier,turn,status=state.gold,state.tier,state.turn,state.status
+  def tag(a,key,default):return number(self.tags[a['eid']],key,default)
+  if not 1<=tier<=7 or len(board)>7 or not self.turn%2 or state.incomplete:
+   self.route=None
+   return '正在同步','等下一次商店更新',status
+  ready=state.known_gold and (turn>=5 or bool(state.skills) or len(board)==7)
+  self.snapshot.update(plan=ready,opponents=self.opponents)
+  out=brain.score(**self.snapshot)
   if not out:
    self.route=None
    return '正在同步','局面暂时无法评分，请手选',status
   scores={v[0]:v for v in out['scores']}
-  def label(a):return f"{a['pos']} 号 {a['name']}"
+  self.trial=out.get('route')
+  if self.trial:
+   status+=f" · {len(self.trial['trials'])} 路试算"
+   trials=[v for v in self.trial['trials'] if isinstance(v,dict)]
+   if trials and not self.route:
+    chosen=max(trials,key=lambda v:v['score'])
+    immediate=max(trials,key=lambda v:v['now']-v['risk']+0.25*max(-2,min(2,v['learned'])))
+    self.trial['without_next']=immediate['first']
+    if chosen['first']!=immediate['first'] and chosen['now']<immediate['now'] and chosen['next']>immediate['next']:
+     self.trial['invest']=True
+  for e,v in scores.items():v[1]+=state.bonus(items[e])[0]
   def power(a):return scores[a['eid']][1]
   def target(a):
    choices=[t for t in a['targets'] if t['ok'] and t['eid'] in scores and t['zone']=='PLAY' and t['pos']]
@@ -214,9 +205,10 @@ class Parser:
    steps=route['steps']
    op,e=steps[0]
    a=items.get(e)
+   if op in ('activate','hero_power'):return state.use(route)
    if op in ('upgrade','refresh'):
     if op=='upgrade' and legal('up'):return f'升到 {tier+1} 本','多步比较 · 升本',status
-    if op=='refresh' and legal('roll'):return '刷新商店','多步比较 · 刷新后重算',status
+    if op=='refresh' and legal('roll') and shop:return '刷新商店','多步比较 · 刷新后重算',status
     return
    if not a or e not in scores:return
    if any(items.get(i,{}).get('id')!=route['ids'].get(i) for _,i in steps):return
@@ -228,8 +220,9 @@ class Parser:
     if e not in sellable or a['zone']!='board' or a['id'].endswith('_G'):return
     if len(steps)>1:
      replacement=items[steps[1][1]]
-     if len(board)!=7 or replacement['zone']!='hand' or replacement['eid'] not in scores:return
-     if not (replacement['ok'] or replacement.get('cap')):return
+     if steps[1][0]=='buy':
+      if replacement['zone']!='shop' or len(hand)>=10 or not route.get('funded') or replacement['eid'] not in state.fundable:return
+     elif len(board)!=7 or replacement['zone']!='hand' or replacement['eid'] not in scores or not (replacement['ok'] or replacement.get('cap')):return
     elif not route['cycle']:return
    elif op=='play_card':
     if a['zone']!='hand' or not a['ok'] or len(board)>=7:return
@@ -237,35 +230,32 @@ class Parser:
    self.expected_ids=(op,e)
    kind='经济循环' if route['cycle'] else '换怪' if route['swap'] else '多步比较'
    verbs={'buy':'买入','sell':'卖出','play_card':'打出'}
+   if route.get('funded') and op=='sell':kind=f"卖后预计 {route['funded']} 金"
    note=kind+' · '+target(a) if op=='play_card' else kind
    if len(steps)>1:
     k,i=steps[1];note+=' · 预计再'+verbs[k]+items[i]['name']
    elif route['cycle']:note+=' · 回收刚打出的随从'
    return verbs[op]+'　'+label(a),note,status
+  if self.route and self.route.get('funded') and self.route['steps'][0][0]=='sell' and (not self.trial or self.trial['steps']!=self.route['steps']):
+   self.route=None
   if self.route:
    answer=planned(self.route)
    if answer:
     self.plan_note=self.route['steps'].copy()
     return answer
    self.route=None
-  # A minion can have separate move, activate and attack options with the same eid.
-  for cid in (FUSION,ADVENTURER):
-   for source in self.options:
-    if source['id']!=cid or source['p']!=own or source['zone']!='PLAY' or not source['pos'] or not source['ok']:continue
-    if tag(source,'INTERACTABLE_OBJECT',0)!=1:continue
-    cost=tag(source,'INTERACTABLE_OBJECT_COST',1)
-    if cost>gold or (cid==FUSION and len(hand)>=10):continue
-    legal_ids={t['eid'] for t in source['targets'] if t['p']==own and t['zone']=='PLAY' and t['pos']}
-    choices=[c for c in board if c['eid'] in legal_ids and c['eid']!=source['eid']]
-    if not choices:continue
-    def priority(c):
-     race=self.tags[c['eid']].get('CARDRACE')
-     peers=sum(self.tags[b['eid']].get('CARDRACE')==race for b in board) if race and race!='ALL' else 0
-     return (peers if cid==FUSION else 0,scores.get(c['eid'],[0,-999])[1])
-    chosen=max(choices,key=priority)
-    self.expected_ids=(source['eid'],chosen['eid'])
-    effect='同族发现' if cid==FUSION else '鲜血宝石'
-    return '发动 '+label(source)+' → 场上 '+label(chosen),f'规则 · {cost} 金 · {effect}',status
+  # Recheck the exact new body after a discovery, including whether it is still worth cycling.
+  if self.recycle and len(board)==7:
+   eid,cid=self.recycle
+   old=items.get(eid)
+   if old and old['id']==cid and old['zone']=='board' and eid in sellable and eid in scores and not cid.endswith('_G'):
+    replacements=[c for c in hand if c['cap'] and c['eid'] in scores]
+    best=max(replacements,key=power,default=None)
+    if best and power(best)>power(old):
+     self.route=dict(steps=[['sell',eid],['play_card',best['eid']]],ids={eid:cid,best['eid']:best['id']},cycle=False,swap=True)
+     answer=planned(self.route)
+     if answer:self.plan_note=self.route['steps'].copy();return answer
+     self.route=None
   route=out.get('route')
   if route:
    route['ids']={i:items[i]['id'] for _,i in route['steps'] if i in items}
@@ -273,6 +263,7 @@ class Parser:
    if answer:
     self.plan_note=route['steps'].copy()
     if len(route['steps'])>1:self.route=route
+    if route.get('invest'):return answer[0],answer[1],answer[2]+' · 侧重下回合'
     return answer
   for a in sorted(hand,key=lambda v:(v['eid'] not in scores,v['pos'])):
    if a['id']=='BG28_897' and not board:continue
@@ -289,7 +280,10 @@ class Parser:
   if best:return '买入　'+label(best),'模型 · 商店从左数，悬停后按购买键',status
   spell=next((a for a in shop if a['eid'] in allowed and self.tags[a['eid']].get('CARDTYPE') in ('SPELL','BATTLEGROUND_SPELL')),None)
   if spell:return '买入　'+label(spell),'规则 · 酒馆法术',status
-  if legal('skill'):return '技能　'+buttons['skill']['name'],'规则 · '+target(buttons['skill']),status
+  if state.skills and not (out.get('route') or {}).get('tested'):
+   source,targets,cost,kind=next(iter(state.skills.values()))
+   return '可用 · '+source['name'],f'{cost} 金 · 未能模拟，请手判目标和收益',status
+  if legal('roll') and not shop:return '等待商店更新','未识别商店，暂不建议刷新',status
   if legal('roll'):return '刷新商店','规则 · 先检查对子和技能',status
   if len(board)>1:
    lineup=sorted(board,key=lambda a:a['pos'])
@@ -300,6 +294,16 @@ class Parser:
     if first!=lineup[0] and any(opener(first)[:2]):
      return '站位参考 · '+label(first)+' 移到最左','优先风怒或圣盾先攻，检查相邻效果和冻结',status
   return '检查站位与冻结','暂时没有明确建议',status
+
+def matches(suggestion,action,name,target,eid,target_id):
+ ids=suggestion.get('expected_ids')
+ if ids:
+  if action in ('activate','hero_power'):
+   return suggestion['text'].startswith('发动 ' if action=='activate' else '技能 ') and tuple(ids)==(eid,target_id)
+  return tuple(ids)==(action,target_id if action in ('buy','sell') else eid)
+ verb={'buy':'买入','sell':'卖出','refresh':'刷新','upgrade':'升到','freeze':'冻结','play_card':'打出'}.get(action)
+ subject=target if action in ('buy','sell') else name
+ return bool(verb and suggestion['text'].startswith(verb) and (action in ('refresh','upgrade') or (subject and subject in suggestion['text'])))
 
 def follow(post,stop):
  b=None
@@ -313,14 +317,16 @@ def follow(post,stop):
   def show(a):
    nonlocal last_advice,last_suggestion
    post((b.batch,*a))
-   advice=(a[0],a[1],a[2])
+   advice=(a[0],a[1],a[2],getattr(p,'expected_ids',None))
    if a[0].startswith(('等待','正在同步','战斗中','对局结束','等新对局')):
+    if a[0].startswith(('等待','正在同步')) and last_suggestion and p and last_suggestion['turn']==p.turn:return
     last_advice=last_suggestion=None
     return
    if advice!=last_advice and not any(x in a[0] for x in ('等待','正在同步','战斗中','读取暂停','日志更新')):
     last_suggestion={'type':'suggestion','time':time.strftime('%Y-%m-%dT%H:%M:%S'),'batch':b.batch,'turn':p.turn if p else None,'text':a[0],'reason':a[1],'status':a[2]}
     last_suggestion['expected_ids']=p.expected_ids
     last_suggestion['route']=p.plan_note
+    last_suggestion.update(snapshot=p.snapshot,choice_scores=p.choice_scores,trial=p.trial)
     write_audit(last_suggestion);last_advice=advice
   def record_action(action,name,target,cid,eid,target_id):
    nonlocal last_advice,last_suggestion
@@ -328,13 +334,7 @@ def follow(post,stop):
    row.update(eid=eid,target_id=target_id)
    if last_suggestion and last_suggestion['turn']==p.turn:
     row['suggestion']=last_suggestion['text']
-    expected={'activate':'发动','buy':'买入','sell':'卖出','refresh':'刷新','upgrade':'升到','freeze':'冻结','play_card':'打出','hero_power':'技能'}.get(action)
-    subject=target if action in ('buy','sell') else name
-    text=last_suggestion['text']
-    row['matches_latest_suggestion']=bool(expected and text.startswith(expected) and
-      (action in ('refresh','upgrade') or (subject and subject in text)) and
-      (action!='activate' or last_suggestion['expected_ids']==(eid,target_id)) and
-      (not last_suggestion['route'] or action in ('refresh','upgrade') or last_suggestion['expected_ids']==(action,target_id if action in ('buy','sell') else eid)))
+    row['matches_latest_suggestion']=matches(last_suggestion,action,name,target,eid,target_id)
    last_suggestion=last_advice=None
    write_audit(row)
   p=None
@@ -406,7 +406,7 @@ def window():
  root.protocol('WM_DELETE_WINDOW',end)
  def update():
   while not q.empty():
-   batch,a,n,i=q.get();title.configure(text=f'●  酒馆助手    /    本地  {batch} · 连续决策')
+   batch,a,n,i=q.get();title.configure(text=f'●  酒馆助手    /    本地  {batch} · 跨回合')
    action.configure(text=a);note.configure(text=n);info.configure(text=i)
   root.after(100,update)
  worker=threading.Thread(target=follow,args=(q.put,stop),daemon=True);worker.start()
