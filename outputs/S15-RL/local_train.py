@@ -1,0 +1,289 @@
+"""Run a bounded Battlegrounds training session without network access."""
+import argparse
+from contextlib import contextmanager
+import json
+import math
+import msvcrt
+import os
+from pathlib import Path
+import secrets
+import shutil
+import statistics as stats
+import subprocess
+import time
+
+ROOT = Path(__file__).resolve().parent
+EXE = ROOT / "ranker_growth_train.exe"
+SAFE_EXE = ROOT / "ranker_growth_safe.exe"
+START = ROOT / "models" / "growth-b0432.json"
+RIVALS = (296, 304, 312, 320, 328)
+COMMON = ("--trained-rivals", "--growth-test=2", "--upgrade", "--guard", "--timewarp")
+ROOMS = {"历史时空桌": (), "混合成长桌": ("--growth-rivals=2",)}
+DEV = ("--growth-rivals=1",)
+MAX_BATCH = 100_000
+
+
+def load(path):
+    return json.loads(path.read_text(encoding="utf8"))
+
+
+def save(path, value):
+    part = path.with_suffix(".tmp")
+    part.write_text(json.dumps(value, ensure_ascii=False, indent=2) + "\n", encoding="utf8")
+    part.replace(path)
+
+
+@contextmanager
+def lock(folder):
+    with (folder / "run.lock").open("a+b") as handle:
+        try:
+            msvcrt.locking(handle.fileno(), msvcrt.LK_NBLCK, 1)
+        except OSError:
+            raise SystemExit("已有本地训练在运行。请查看训练结果目录。") from None
+        yield
+
+
+def call(run, *arguments, executable=None):
+    executable = EXE if executable is None else executable
+    result = subprocess.run([str(executable), *map(str, arguments)], cwd=run,
+                            stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
+    lines = result.stdout.decode("utf8", errors="replace")
+    with (run / "run.log").open("a", encoding="utf8") as handle:
+        handle.write(lines)
+    if result.returncode:
+        raise RuntimeError(f"模拟器退出码 {result.returncode}。详情见 {run / 'run.log'}")
+    return lines
+
+
+def evaluate(run, model, seed, games, label, flags, executable=None):
+    path = run / (label + ".json")
+    if not path.exists():
+        part = path.with_suffix(".writing")
+        call(run, "eval", model, seed, games, part, *COMMON, *flags, executable=executable)
+        path_data = load(part)
+        verify_rows(path_data, seed, games)
+        part.replace(path)
+    else:
+        path_data = load(path)
+        verify_rows(path_data, seed, games)
+    return path_data
+
+
+def verify_rows(rows, seed, games):
+    if len(rows) != games or any(row["seed"] != seed + i or not 1 <= row["place"] <= 8
+                                 for i, row in enumerate(rows)):
+        raise ValueError("评测对局数量、种子或名次异常")
+
+
+def average(rows):
+    return stats.mean(row["place"] for row in rows)
+
+
+def compare(base, candidate):
+    delta = [a["place"] - b["place"] for a, b in zip(base, candidate, strict=True)]
+    gain = stats.mean(delta)
+    margin = 1.96 * stats.stdev(delta) / math.sqrt(len(delta))
+
+    def brief(rows):
+        boards = [b[4] for row in rows for b in row["boards"] if b[0] == 14]
+        return {"rank": average(rows),
+                "top4": stats.mean(row["place"] <= 4 for row in rows),
+                "eighth": stats.mean(row["place"] == 8 for row in rows),
+                "rejected": sum(row["rejected"] for row in rows),
+                "buy_misses": sum(row["miss"] for row in rows),
+                "r14_n": len(boards),
+                "r14_largest_median": stats.median(boards) if boards else None,
+                "r14_thousand": sum(b >= 1000 for b in boards)}
+
+    return {"base": brief(base), "candidate": brief(candidate), "gain": gain,
+            "lo": gain - margin, "hi": gain + margin}
+
+
+def init(folder, args):
+    current = folder / "current.json"
+    initial = Path(load(current)["model"]) if current.exists() else START
+    batch = load(initial)["batch"]
+    if batch + args.batch_step > MAX_BATCH:
+        raise RuntimeError("当前训练器已到批次上限，旧存档仍可使用。")
+    session_id = secrets.randbits(28)
+    seed = (session_id + 1) << 28
+    run = folder / f"run-{time.strftime('%Y%m%d-%H%M%S')}-{session_id:08x}"
+    (run / "models").mkdir(parents=True)
+    shutil.copyfile(initial, run / "models/base.json")
+    for rival in RIVALS:
+        name = f"timewarp-b{rival:04d}.json"
+        shutil.copyfile(ROOT / "models" / name, run / "models" / name)
+    state = {"seed": seed, "base_batch": batch, "last": batch, "best": None, "history": [],
+             "seconds": 0., "budget": args.minutes * 60, "limit": args.blocks,
+             "step": args.batch_step, "games": args.eval_games, "patience": args.patience,
+             "done": False, "test": args.test_mode, "source": initial.name}
+    save(run / "state.json", state)
+    save(folder / "active.json", {"run": run.name})
+    return run, state
+
+
+def checkpoint(batch):
+    return f"models/growth-b{batch:04d}.json"
+
+
+def train(folder, run, state):
+    state_file = run / "state.json"
+    started = time.monotonic()
+    prefix = state["seed"]
+    dev_seed = prefix + 100_000_000
+    spent = state["seconds"]
+    if "dev_base" not in state:
+        state["dev_base"] = average(evaluate(run, "models/base.json", dev_seed, 1024, "dev-base", DEV))
+        save(state_file, state)
+    reason = "达到训练时限"
+    while "reason" not in state:
+        batch = state["last"]
+        if state["history"] and (time.monotonic() - started + spent >= state["budget"]):
+            break
+        if state["limit"] and len(state["history"]) >= state["limit"]:
+            reason = "达到训练批次数"
+            break
+        if batch + state["step"] > MAX_BATCH:
+            reason = "达到训练器批次上限"
+            break
+        best = state["best"]
+        if best is not None and state["patience"] and len(state["history"]) - best["index"] >= state["patience"]:
+            reason = "开发桌连续多轮未明显刷新最好成绩"
+            break
+        target = batch + state["step"]
+        model = checkpoint(target)
+        if (run / model).is_file():
+            # The trainer may have saved just before an interruption.
+            rows = evaluate(run, model, dev_seed, 1024, f"recovered-{target}", DEV,
+                            executable=SAFE_EXE)
+            score = average(rows)
+        else:
+            start_model = checkpoint(batch) if state["history"] else "models/base.json"
+            print(f"正在训练到第 {target} 批，已完成 {(batch - state['base_batch']) * 256:,} 局。", flush=True)
+            command = ("train", target, start_model, *COMMON, *DEV, "--growth-train",
+                       "--keep-optimizer", f"--training-seed={prefix}", f"--dev-seed={dev_seed}",
+                       f"--save-every={state['step']}")
+            try:
+                lines = call(run, *command)
+            except RuntimeError as error:
+                native_crash = any(code in str(error) for code in (
+                    "退出码 3221226356", "退出码 -1073740940",
+                    "退出码 3221225477", "退出码 -1073741819",
+                ))
+                if not native_crash:
+                    raise
+                with (run / "run.log").open("a", encoding="utf8") as handle:
+                    handle.write(f"并行训练器异常退出。保留检查点，改用单线程恢复第 {target} 批。\n")
+                if (run / model).is_file():
+                    rows = evaluate(run, model, dev_seed, 1024, f"recovered-{target}", DEV,
+                                    executable=SAFE_EXE)
+                    score = average(rows)
+                    lines = None
+                else:
+                    lines = call(run, *command, executable=SAFE_EXE)
+            if lines is not None:
+                fields = lines.strip().splitlines()[-1].split("|")
+                if int(fields[0]) != target or int(fields[4]) != 0 or not (run / model).is_file():
+                    raise RuntimeError("训练返回的存档或开发评测异常。")
+                score = float(fields[2])
+        state["last"] = target
+        entry = {"batch": target, "rank": score, "index": len(state["history"]) + 1}
+        state["history"].append(entry)
+        if best is None or score < best["rank"] - 0.01:
+            state["best"] = entry
+        state["seconds"] = spent + time.monotonic() - started
+        save(state_file, state)
+    if "reason" not in state:
+        state["reason"] = reason
+        save(state_file, state)
+    games = state["games"]
+    results = {}
+    best = state["best"]
+    if best is None:
+        raise RuntimeError("当前版本未生成可验证的训练存档。")
+    print(f"训练结束，正在用两个对手桌复测第 {best['batch']} 批。", flush=True)
+    for i, (room, flags) in enumerate(ROOMS.items()):
+        seed = prefix + 110_000_000 + 100_000 * i
+        base = evaluate(run, "models/base.json", seed, games, f"eval-{i}-base", flags)
+        candidate = evaluate(run, checkpoint(best["batch"]), seed, games, f"eval-{i}-candidate", flags)
+        results[room] = compare(base, candidate)
+
+    improved = best["rank"] < state["dev_base"] and all(
+        row["gain"] > 0 and row["candidate"]["rejected"] == 0 and row["candidate"]["buy_misses"] == 0
+        and row["candidate"]["eighth"] <= row["base"]["eighth"] + 0.01
+        for row in results.values()
+    ) and any(row["lo"] > 0 for row in results.values())
+    if improved and not state["test"]:
+        save(folder / "current.json", {"model": str(run / checkpoint(best["batch"]))})
+    write_summary(folder, run, state, results, improved)
+    state["done"] = True
+    save(state_file, state)
+
+
+def write_summary(folder, run, state, results, improved):
+    best = state["best"]
+    verdict = "通过，下一轮从候选存档开始" if improved else "保留本轮起始存档"
+    if state["test"]:
+        verdict = "流程测试，未更换正式存档"
+    lines = [
+        "# 本地训练摘要", "",
+        f"- 结果 {verdict}",
+        f"- 训练 {(state['last'] - state['base_batch']) * 256:,} 局，用时约 {state['seconds'] / 60:.1f} 分钟。{state['reason']}。",
+        f"- 起始存档 {state['source']}，候选第 {best['batch']} 批",
+        f"- 开发桌平均名次 {state['dev_base']:.3f} → {best['rank']:.3f}",
+        f"- 每桌 {state['games']:,} 个新开局。单怪身材取攻或血较大者。", "",
+        "| 模拟对手 | 平均名次 | 前四率 | 第八率 | 第14回合最大单怪中位数 | 过千场数 |",
+        "| --- | --- | --- | --- | --- | --- |",
+    ]
+    for room, result in results.items():
+        a, b = result["base"], result["candidate"]
+        lines.append(f"| {room} | {a['rank']:.3f} → {b['rank']:.3f} | "
+                     f"{a['top4']:.1%} → {b['top4']:.1%} | {a['eighth']:.1%} → {b['eighth']:.1%} | "
+                     f"{a['r14_largest_median']} → {b['r14_largest_median']} | "
+                     f"{a['r14_thousand']}/{a['r14_n']} → {b['r14_thousand']}/{b['r14_n']} |")
+    for room, row in results.items():
+        lines.append(f"- {room}平均名次提升的约 95% 区间为 {row['lo']:.3f} 到 {row['hi']:.3f}，"
+                     f"候选非法动作 {row['candidate']['rejected']} 次，连带买入失败 {row['candidate']['buy_misses']} 次。")
+    lines.extend(["", f"完整记录目录 {run.name}。以上均为本地模拟结果。"])
+    content = "\n".join(lines) + "\n"
+    (run / "summary.md").write_text(content, encoding="utf8")
+    temporary = folder / "训练摘要.tmp"
+    temporary.write_text(content, encoding="utf8")
+    temporary.replace(folder / "训练摘要.md")
+    print(f"{verdict}。摘要已写入 {folder / '训练摘要.md'}。", flush=True)
+
+
+def main():
+    p = argparse.ArgumentParser(description=__doc__)
+    p.add_argument("--minutes", type=float, default=120)
+    p.add_argument("--batch-step", type=int, default=8)
+    p.add_argument("--blocks", type=int, default=0, help="0 uses the time limit")
+    p.add_argument("--eval-games", type=int, default=4096)
+    p.add_argument("--patience", type=int, default=0)
+    p.add_argument("--test-mode", action="store_true")
+    args = p.parse_args()
+    if not (0 < args.minutes <= 480 and 8 <= args.batch_step <= 64 and args.blocks >= 0
+            and 2 <= args.eval_games <= 8192 and args.patience >= 0):
+        p.error("训练时间或评测设置超出范围")
+    folder = ROOT / ("local-training-test" if args.test_mode else "local-training")
+    folder.mkdir(exist_ok=True)
+    active = folder / "active.json"
+    with lock(folder):
+        run = folder / load(active)["run"] if active.exists() else None
+        state = load(run / "state.json") if run else None
+        if state is None or state["done"]:
+            run, state = init(folder, args)
+        else:
+            print(f"从第 {state['last']} 批继续上次训练。", flush=True)
+        try:
+            train(folder, run, state)
+            if state["done"] and not state["test"]:
+                os.startfile(folder / "训练摘要.md")
+        except KeyboardInterrupt:
+            print("已暂停。下次打开可以从已有存档继续。")
+            raise SystemExit(130) from None
+
+
+if __name__ == "__main__":
+    main()
+

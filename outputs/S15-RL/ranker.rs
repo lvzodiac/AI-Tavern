@@ -1,0 +1,864 @@
+use serde_json::json;
+use std::thread;
+use std::time::Instant;
+use taverngym::{
+    Action, Game, RulesConfig, bot,
+    state::{Item, Minion, Pending},
+    types::Kw,
+};
+
+// The bot proposes an action. We rescore minion swaps, purchases and attack order
+// using only visible minions, hand and shop. No access to future randomness.
+fn score(m: &Minion, w: i64) -> i64 {
+    let a = i64::from(m.atk.max(0));
+    let h = i64::from(m.hp.max(1));
+    let mut v = a + h + 2 * i64::from(m.tier);
+    if m.has(Kw::DIVINE_SHIELD) {
+        v += w * (a + 4) / 3;
+    }
+    if m.has(Kw::VENOMOUS) {
+        v += w * 6;
+    }
+    if m.has(Kw::REBORN) {
+        v += w * 3;
+    }
+    if m.has(Kw::WINDFURY) {
+        v += w * a / 6;
+    }
+    if m.has(Kw::RESILIENT) {
+        v += w * h / 8;
+    }
+    if m.golden {
+        v += 5;
+    }
+    v
+}
+fn decide(g: &mut Game, p: usize, policy: usize) -> Action {
+    let a = bot::choose_action(g, p);
+    let s = &g.players[p];
+    if policy == 0 || !s.pending.is_empty() || s.actions_this_turn >= 45 {
+        return a;
+    }
+    if !matches!(
+        a,
+        Action::EndTurn | Action::Buy(_) | Action::Sell(_) | Action::Refresh | Action::Upgrade
+    ) {
+        return a;
+    }
+    let legal = g.legal_mask(p);
+    let ok = |b: Action| legal[b.encode()];
+    let w = [1, 3, 6][(policy - 1) % 3];
+    let gap = [0, 5][((policy - 1) / 3) % 2];
+    let early = (policy - 1) / 6 == 1;
+    if early && ok(Action::Upgrade) && g.turn >= 2 && g.turn >= 2 * u32::from(s.tier) && s.tier <= 4
+    {
+        return Action::Upgrade;
+    }
+    if matches!(a, Action::Upgrade) {
+        return a;
+    }
+    let weakest = s
+        .board
+        .iter()
+        .enumerate()
+        .filter(|(i, _)| ok(Action::Sell(*i)))
+        .min_by_key(|(_, m)| score(m, w));
+    let full = s.board.len() >= g.cfg.board_size;
+    if full
+        && let Some((i, weak)) = weakest
+        && s.hand
+            .iter()
+            .any(|x| matches!(&x.item,Item::Minion(m) if score(m,w)>score(weak,w)+gap))
+    {
+        return Action::Sell(i);
+    }
+    let best = s
+        .shop
+        .iter()
+        .enumerate()
+        .filter_map(|(i, x)| {
+            let Item::Minion(m) = &x.item else {
+                return None;
+            };
+            if !ok(Action::Buy(i)) {
+                return None;
+            }
+            let copies = s
+                .board
+                .iter()
+                .filter(|b| !b.golden && b.card == m.card)
+                .count()
+                + s.hand.iter().filter(|b| b.item.card() == m.card).count();
+            Some((
+                i,
+                score(m, w)
+                    + match copies {
+                        0 => 0,
+                        1 => 4,
+                        _ => 30,
+                    },
+                copies,
+            ))
+        })
+        .max_by_key(|(_, v, _)| *v);
+    if let Some((i, v, copies)) = best {
+        if !full || copies >= 2 {
+            return Action::Buy(i);
+        }
+        if let Some((j, weak)) = weakest
+            && v > score(weak, w) + gap
+            && s.gold >= g.minion_price(p)
+        {
+            return Action::Sell(j);
+        }
+    }
+    if full
+        && (matches!(a, Action::Sell(_))
+            || matches!(a,Action::Buy(i) if matches!(&s.shop[i].item,Item::Minion(_))))
+    {
+        if ok(Action::Refresh) && s.gold > 3 {
+            return Action::Refresh;
+        }
+        if ok(Action::EndTurn) {
+            return Action::EndTurn;
+        }
+    }
+    if a == Action::EndTurn && s.board.len() > 1 {
+        let key = |m: &Minion| (m.has(Kw::WINDFURY), m.atk);
+        if let Some(i) = (1..s.board.len()).find(|&i| key(&s.board[i]) > key(&s.board[i - 1])) {
+            let mv = Action::Move { from: i, to: i - 1 };
+            if ok(mv) {
+                return mv;
+            }
+        }
+    }
+    a
+}
+use serde::{Deserialize, Serialize};
+use std::fs;
+use taverngym::{cards::db, rng::Rng, types::Mech};
+const F: usize = 22;
+const H: usize = 12;
+const BASE: usize = F * H + H;
+fn upgrade_index() -> usize {
+    BASE + db().len()
+}
+const BATCH: usize = 256;
+const PATCH: &str = "37.2.2.260263";
+const POLICY: &str = "37.2.2.260263-r2";
+const WORKERS: usize = 4;
+#[derive(Serialize, Deserialize, Clone)]
+struct Model {
+    version: String,
+    batch: usize,
+    theta: Vec<f32>,
+    m: Vec<f32>,
+    v: Vec<f32>,
+    avg: f32,
+}
+fn random(r: &mut Rng) -> f32 {
+    ((r.next_u64() >> 40) as f32) / 16777216.
+}
+impl Model {
+    fn init() -> Self {
+        let n = BASE + db().len() + 1;
+        let mut r = Rng::new(1978);
+        let mut theta = vec![0.; n];
+        for x in &mut theta[..BASE] {
+            *x = (random(&mut r) - 0.5) * 0.28;
+        }
+        Self {
+            version: POLICY.into(),
+            batch: 0,
+            theta,
+            m: vec![0.; n],
+            v: vec![0.; n],
+            avg: 4.5,
+        }
+    }
+    fn load(path: &str) -> Self {
+        let m: Self = serde_json::from_slice(&fs::read(path).unwrap()).unwrap();
+        assert!(m.version == PATCH || m.version == POLICY);
+        let mut m = m;
+        if m.theta.len() == BASE + db().len() {
+            m.theta.push(0.);
+            m.m.push(0.);
+            m.v.push(0.);
+        }
+        assert_eq!(m.theta.len(), BASE + db().len() + 1);
+        m.version = POLICY.into();
+        m
+    }
+    fn save(&self) {
+        let name = format!("models/b{:04}.json", self.batch);
+        let tmp = format!("{name}.tmp");
+        assert!(
+            !std::path::Path::new(&name).exists(),
+            "checkpoint exists: {name}"
+        );
+        fs::write(&tmp, serde_json::to_vec(self).unwrap()).unwrap();
+        fs::rename(tmp, name).unwrap();
+    }
+    fn update(&mut self, g: &[f32], place: f32) {
+        self.batch += 1;
+        self.avg = 0.8 * self.avg + 0.2 * place;
+        let t = self.batch as i32;
+        for (i, &d) in g.iter().enumerate() {
+            let x = d / BATCH as f32;
+            self.m[i] = 0.9 * self.m[i] + 0.1 * x;
+            self.v[i] = 0.99 * self.v[i] + 0.01 * x * x;
+            let step = if i >= upgrade_index() {
+                0.065
+            } else if i >= BASE {
+                0.085
+            } else {
+                0.009
+            };
+            let corr = self.m[i]
+                / (1. - 0.9f32.powi(t))
+                / ((self.v[i] / (1. - 0.99f32.powi(t))).sqrt() + 0.0001);
+            self.theta[i] = (self.theta[i] * 0.9996 + step * corr).clamp(-3.5, 3.5);
+            assert!(self.theta[i].is_finite());
+        }
+    }
+}
+struct OptionScore {
+    idx: usize,
+    card: usize,
+    x: [f32; F],
+    h: [f32; H],
+    z: f32,
+    prob: f32,
+    upgrade: bool,
+}
+fn features(g: &Game, p: usize, m: &Minion, on_board: bool) -> [f32; F] {
+    let s = &g.players[p];
+    let d = db().get(m.card);
+    let count = s
+        .board
+        .iter()
+        .filter(|b| b.eid != m.eid && !b.golden && b.card == m.card)
+        .count()
+        + s.hand.iter().filter(|b| b.item.card() == m.card).count();
+    let friends = s
+        .board
+        .iter()
+        .filter(|b| b.eid != m.eid && b.races.intersects(m.races))
+        .count();
+    let b = |v: bool| if v { 1. } else { 0. };
+    let key = |v| b(m.has(v));
+    let effect = |v| b(d.mech.has(v));
+    [
+        1.,
+        (g.turn as f32 - 6.) / 5.,
+        s.board.len() as f32 / 7.,
+        (s.health + s.armor) as f32 / 35.,
+        m.tier as f32 / 5.,
+        (m.atk.max(0) as f32).ln_1p() / 3.,
+        (m.hp.max(0) as f32).ln_1p() / 3.,
+        friends as f32 / 4.,
+        b(count >= 1),
+        b(count >= 2),
+        key(Kw::DIVINE_SHIELD),
+        key(Kw::REBORN),
+        key(Kw::RESILIENT),
+        key(Kw::WINDFURY),
+        key(Kw::VENOMOUS),
+        effect(Mech::BATTLECRY),
+        effect(Mech::DEATHRATTLE),
+        effect(Mech::END_OF_TURN),
+        effect(Mech::RALLY),
+        b(m.golden),
+        b(on_board),
+        b(d.spellcraft.is_some()),
+    ]
+}
+fn encode(net: &Model, g: &Game, p: usize, m: &Minion, i: usize, board: bool) -> OptionScore {
+    let x = features(g, p, m, board);
+    let mut h = [0.; H];
+    let card = BASE + m.card.idx();
+    let mut z = net.theta[card];
+    for j in 0..H {
+        let mut u = 0.;
+        for k in 0..F {
+            u += net.theta[j * F + k] * x[k];
+        }
+        h[j] = u.tanh();
+        z += h[j] * net.theta[H * F + j];
+    }
+    // Fixed prior on immediate stats. The bounded residual learns longer term value.
+    let val = score(m, 3) as f32;
+    z += (val / 12.).ln_1p() * 3.6
+        + 0.38 * x[7]
+        + 0.25 * x[8]
+        + (if board { 0. } else { 3.2 * x[9] })
+        + 0.7 * x[17]
+        + 0.4 * x[16];
+    OptionScore {
+        idx: i,
+        card,
+        x,
+        h,
+        z,
+        prob: 0.,
+        upgrade: false,
+    }
+}
+fn upgrade_option(net: &Model, g: &Game, p: usize, preferred: bool) -> OptionScore {
+    let s = &g.players[p];
+    let mut x = [0.; F];
+    x[0] = 1.;
+    x[1] = (g.turn as f32 - 6.) / 5.;
+    x[2] = s.board.len() as f32 / 7.;
+    x[3] = (s.health + s.armor) as f32 / 35.;
+    x[4] = s.tier as f32 / 5.;
+    x[5] = s.gold as f32 / 10.;
+    x[6] = g.upgrade_price(p) as f32 / 10.;
+    x[7] = (s.board.iter().map(|m| (m.atk + m.hp).max(0)).sum::<i32>() as f32).ln_1p() / 5.;
+    let mut h = [0.; H];
+    let mut z = net.theta[upgrade_index()];
+    for j in 0..H {
+        let mut v = 0.;
+        for k in 0..F {
+            v += net.theta[j * F + k] * x[k];
+        }
+        h[j] = v.tanh();
+        z += h[j] * net.theta[H * F + j];
+    }
+    z += 4.0 + if preferred { 0.55 } else { 0. };
+    OptionScore {
+        idx: usize::MAX,
+        card: upgrade_index(),
+        x,
+        h,
+        z,
+        prob: 0.,
+        upgrade: true,
+    }
+}
+fn sample(
+    net: &Model,
+    opts: &mut [OptionScore],
+    train: bool,
+    rng: &mut Rng,
+    grad: &mut [f32],
+) -> usize {
+    let best = opts
+        .iter()
+        .enumerate()
+        .max_by(|a, b| a.1.z.total_cmp(&b.1.z))
+        .unwrap()
+        .0;
+    if !train || opts.len() == 1 {
+        return best;
+    }
+    let max = opts[best].z;
+    let mut sum = 0.;
+    for o in opts.iter_mut() {
+        o.prob = (o.z - max).exp();
+        sum += o.prob;
+    }
+    let mut r = random(rng) * sum;
+    let mut pick = best;
+    for (i, o) in opts.iter().enumerate() {
+        r -= o.prob;
+        if r <= 0. {
+            pick = i;
+            break;
+        }
+    }
+    // Score-function gradient of the sampled purchase. The simulator RNG stays independent.
+    for (i, o) in opts.iter().enumerate() {
+        let d = if i == pick { 1. } else { 0. } - o.prob / sum;
+        grad[o.card] += d;
+        for j in 0..H {
+            grad[F * H + j] += d * o.h[j];
+            let a = d * net.theta[F * H + j] * (1. - o.h[j] * o.h[j]);
+            for k in 0..F {
+                grad[j * F + k] += a * o.x[k];
+            }
+        }
+    }
+    pick
+}
+#[derive(Default)]
+struct Memory {
+    buy: Option<taverngym::cards::CardId>,
+    bad: usize,
+    learned: usize,
+}
+fn choose(
+    g: &mut Game,
+    p: usize,
+    net: &Model,
+    mode: usize,
+    rng: &mut Rng,
+    grad: &mut [f32],
+    mem: &mut Memory,
+) -> Action {
+    if mode == 0 {
+        return decide(g, p, 2);
+    }
+    let s = &g.players[p];
+    if let Some(Pending::Target {
+        options,
+        cont: taverngym::state::Continuation::HeroPower { slot, .. },
+    }) = s.pending.last()
+        && s.powers
+            .get(*slot as usize)
+            .is_some_and(|hp| db().get(hp.card).id == "BG21_HERO_020p")
+    {
+        if let Some(i) = options
+            .iter()
+            .position(|e| !s.board.iter().any(|m| m.eid == *e))
+        {
+            return Action::Choose(i);
+        }
+        if g.legal_mask(p)[Action::Cancel.encode()] {
+            return Action::Cancel;
+        }
+    }
+    if !s.pending.is_empty() {
+        return bot::choose_action(g, p);
+    }
+    let mask = g.legal_mask(p);
+    let ok = |a: Action| mask[a.encode()];
+    if let Some(c) = mem.buy.take() {
+        if let Some(i) = s
+            .shop
+            .iter()
+            .enumerate()
+            .position(|(i, b)| b.item.card() == c && ok(Action::Buy(i)))
+        {
+            return Action::Buy(i);
+        }
+        mem.bad += 1;
+    }
+    let a = bot::choose_action(g, p);
+    let s = &g.players[p];
+    if let Action::HeroPower(i) = a
+        && s.powers
+            .get(i)
+            .is_some_and(|hp| db().get(hp.card).id == "BG21_HERO_020p")
+        && !s
+            .shop
+            .iter()
+            .any(|x| matches!(&x.item,Item::Minion(m) if !m.races.is_none()))
+        && ok(Action::EndTurn)
+    {
+        return Action::EndTurn;
+    }
+    if s.actions_this_turn >= 56
+        && ok(Action::EndTurn)
+        && !matches!(a, Action::Play { .. } | Action::Magnetize { .. })
+    {
+        return Action::EndTurn;
+    }
+    let normal = matches!(
+        a,
+        Action::Refresh | Action::EndTurn | Action::Sell(_) | Action::Buy(_)
+    );
+    if !(normal || mode >= 3 && a == Action::Upgrade) {
+        return a;
+    }
+    let full = s.board.len() >= g.cfg.board_size;
+    if s.actions_this_turn >= 50 && full && ok(Action::EndTurn) {
+        return Action::EndTurn;
+    }
+    let mut weak = None;
+    if full {
+        weak = s
+            .board
+            .iter()
+            .enumerate()
+            .filter(|(i, _)| ok(Action::Sell(*i)))
+            .map(|(i, b)| encode(net, g, p, b, i, true))
+            .min_by(|a, b| a.z.total_cmp(&b.z));
+        if let Some(w) = &weak {
+            if s.hand.iter().any(|h|matches!(&h.item,Item::Minion(m) if m.triple_reward||encode(net,g,p,m,0,false).z>w.z+0.5)){return Action::Sell(w.idx)}
+        }
+    }
+    let mut options = Vec::with_capacity(8);
+    for (i, slot) in s.shop.iter().enumerate() {
+        if !ok(Action::Buy(i)) {
+            continue;
+        }
+        if let Item::Minion(m) = &slot.item {
+            let o = encode(net, g, p, m, i, false);
+            if !full
+                || o.x[9] > 0.
+                || weak
+                    .as_ref()
+                    .is_some_and(|w| o.z > w.z + 0.38 && s.gold >= g.minion_price(p))
+            {
+                options.push(o);
+            }
+        }
+    }
+    if mode >= 3 && ok(Action::Upgrade) && !options.is_empty() && !s.board.is_empty() {
+        options.push(upgrade_option(net, g, p, a == Action::Upgrade));
+    } else if a == Action::Upgrade {
+        return a;
+    }
+    if !options.is_empty() {
+        if options.len() > 1 {
+            mem.learned += 1;
+        }
+        let sel = sample(net, &mut options, mode == 2 || mode == 4, rng, grad);
+        let o = &options[sel];
+        if o.upgrade {
+            return Action::Upgrade;
+        }
+        if full && o.x[9] < 0.5 {
+            mem.buy = Some(s.shop[o.idx].item.card());
+            return Action::Sell(weak.unwrap().idx);
+        }
+        return Action::Buy(o.idx);
+    }
+    if matches!(a,Action::Buy(i) if matches!(s.shop[i].item,Item::Spell{..})) {
+        return a;
+    }
+    if full
+        && matches!(
+            a,
+            Action::Sell(_) | Action::Buy(_) | Action::EndTurn | Action::Refresh
+        )
+    {
+        if let Some((i, _)) = s
+            .shop
+            .iter()
+            .enumerate()
+            .filter(|(i, b)| ok(Action::Buy(*i)) && matches!(b.item, Item::Spell { .. }))
+            .max_by_key(|(_, b)| db().get(b.item.card()).tier)
+        {
+            return Action::Buy(i);
+        }
+        if s.gold > 3 && ok(Action::Refresh) {
+            return Action::Refresh;
+        }
+        if ok(Action::EndTurn) {
+            return Action::EndTurn;
+        }
+    }
+    a
+}
+#[derive(Default, Serialize)]
+struct Row {
+    seed: u64,
+    place: u8,
+    n: usize,
+    rejected: usize,
+    multi: usize,
+    miss: usize,
+    upgrades: usize,
+    turn4_tier: usize,
+    turn8_tier: usize,
+    streak: usize,
+    empty: usize,
+    limit: usize,
+    spare: usize,
+}
+fn game(net: &Model, seed: u64, mode: usize, grad: &mut [f32], trace: bool) -> Row {
+    let p = seed as usize % 8;
+    let mut g = Game::new(seed, RulesConfig::default());
+    let mut rng = Rng::new(seed ^ 0x1776aacc);
+    let mut mem = Memory::default();
+    let mut row = Row {
+        seed,
+        ..Default::default()
+    };
+    let mut log = vec![];
+    for _ in 0..1000 {
+        if g.is_over() || g.stopped_reason.is_some() {
+            break;
+        }
+        for j in 0..8 {
+            if !g.needs_action(j) {
+                continue;
+            }
+            if j != p {
+                opponent(&mut g, j, (j + 8 - p) % 8, seed);
+                continue;
+            }
+            let t = g.turn;
+            let mut refresh = 0;
+            mem.buy = None;
+            for _ in 0..200 {
+                if g.turn != t || !g.needs_action(p) {
+                    break;
+                }
+                if g.auto_claim_buddy(p) {
+                    continue;
+                }
+                let a = choose(&mut g, p, net, mode, &mut rng, grad, &mut mem);
+                row.n += 1;
+                row.upgrades += usize::from(a == Action::Upgrade);
+                let pl = &g.players[p];
+                if a == Action::Refresh {
+                    refresh += 1;
+                    if refresh == 5 {
+                        row.streak += 1
+                    }
+                } else {
+                    refresh = 0
+                }
+                if a == Action::EndTurn {
+                    if t == 4 {
+                        row.turn4_tier = pl.tier as usize;
+                    }
+                    if t == 8 {
+                        row.turn8_tier = pl.tier as usize;
+                    }
+                    if pl.board.is_empty() && t >= 3 {
+                        row.empty += 1
+                    }
+                    if pl.actions_this_turn >= 42 {
+                        row.limit += 1
+                    }
+                    if pl.board.len() < 7
+                        && pl.gold >= 3
+                        && pl.shop.iter().enumerate().any(|(i, b)| {
+                            matches!(b.item, Item::Minion(_))
+                                && g.legal_mask(p)[Action::Buy(i).encode()]
+                        })
+                    {
+                        row.spare += 1
+                    }
+                }
+                if trace {
+                    let name = |id| db().get(id).name_zh.clone();
+                    let act = match a {
+                        Action::Buy(i) => format!("买 {}", name(pl.shop[i].item.card())),
+                        Action::Sell(i) => format!("卖 {}", name(pl.board[i].card)),
+                        Action::Play { hand, .. } => {
+                            format!("打出 {}", name(pl.hand[hand].item.card()))
+                        }
+                        Action::Upgrade => format!("升至 {} 本", pl.tier + 1),
+                        Action::Refresh => "刷新".into(),
+                        Action::EndTurn => "结束".into(),
+                        Action::Freeze => "冻结".into(),
+                        Action::Magnetize { .. } => "磁力合体".into(),
+                        Action::Activate(_) => "发动随从".into(),
+                        Action::NextHandPage => "切换手牌".into(),
+                        Action::Cancel => "取消".into(),
+                        Action::Move { .. } => "调整站位".into(),
+                        Action::HeroPower(_) => "英雄技能".into(),
+                        Action::Choose(i) => match pl.pending.last() {
+                            Some(Pending::Timewarp { options, .. }) => options
+                                .get(i)
+                                .map(|v| format!("时空扭曲 · {}", name(v.0.card())))
+                                .unwrap_or("离开时空扭曲".into()),
+                            Some(Pending::Discover { options, .. }) => {
+                                format!("发现 {}", name(options[i].card()))
+                            }
+                            _ => format!("选择第 {} 项", i + 1),
+                        },
+                        _ => format!("{a:?}"),
+                    };
+                    log.push(json!({"turn":t,"life":pl.health+pl.armor,"gold":pl.gold,"tier":pl.tier,"action":act,"hero":pl.hero.map(name),"board":if a==Action::EndTurn{pl.board.iter().map(|m|(name(m.card),m.atk,m.hp,m.golden)).collect::<Vec<_>>()}else{vec![]}}));
+                }
+                if g.apply(p, a).is_err() {
+                    row.rejected += 1;
+                    let fallback = if g.players[p].pending.is_empty() {
+                        Action::EndTurn
+                    } else {
+                        Action::Choose(0)
+                    };
+                    if g.apply(p, fallback).is_err() {
+                        break;
+                    }
+                }
+                if g.players[p].ended_turn || !g.players[p].alive {
+                    break;
+                }
+            }
+        }
+    }
+    assert!(g.is_over() && g.stopped_reason.is_none(), "seed {seed}");
+    row.place = g.players[p].placement;
+    assert!((1..=8).contains(&row.place));
+    row.multi = mem.learned;
+    row.miss = mem.bad;
+    if trace {
+        fs::write(
+            format!("trace-{seed}.json"),
+            serde_json::to_vec(&json!({"game":row,"log":log})).unwrap(),
+        )
+        .unwrap();
+    }
+    row
+}
+fn games(net: &Model, start: u64, n: usize, mode: usize) -> (Vec<Row>, Vec<f32>) {
+    let mut rows = vec![];
+    let mut grad = vec![0.; net.theta.len()];
+    thread::scope(|scope| {
+        let jobs: Vec<_> = (0..WORKERS)
+            .map(|k| {
+                thread::Builder::new()
+                    .stack_size(16 << 20)
+                    .spawn_scoped(scope, move || {
+                        let mut acc = vec![0.; net.theta.len()];
+                        let mut buf = acc.clone();
+                        let mut rr = vec![];
+                        for i in (k..n).step_by(WORKERS) {
+                            buf.fill(0.);
+                            let row = game(net, start + i as u64, mode, &mut buf, false);
+                            if mode == 2 || mode == 4 {
+                                let adv = (net.avg - row.place as f32) / 2.3;
+                                for (d, x) in acc.iter_mut().zip(&buf) {
+                                    *d += adv * x;
+                                }
+                            }
+                            rr.push(row)
+                        }
+                        (rr, acc)
+                    })
+                    .unwrap()
+            })
+            .collect();
+        for job in jobs {
+            let (rs, gg) = job.join().unwrap();
+            rows.extend(rs);
+            for (d, x) in grad.iter_mut().zip(gg) {
+                *d += x;
+            }
+        }
+    });
+    rows.sort_by_key(|r| r.seed);
+    (rows, grad)
+}
+fn mean(r: &[Row]) -> f32 {
+    r.iter().map(|a| a.place as usize).sum::<usize>() as f32 / r.len() as f32
+}
+static LEAGUE: std::sync::OnceLock<Vec<Model>> = std::sync::OnceLock::new();
+fn opponent(g: &mut Game, j: usize, rel: usize, seed: u64) {
+    let Some(pool) = LEAGUE.get() else {
+        bot::play_turn(g, j);
+        return;
+    };
+    let model = &pool[(rel - 1 + (seed as usize / 8) % 7) % 7];
+    let mut mem = Memory::default();
+    let mut rng = Rng::new(1);
+    let t = g.turn;
+    for _ in 0..200 {
+        if !g.needs_action(j) || g.turn != t {
+            break;
+        }
+        if g.auto_claim_buddy(j) {
+            continue;
+        }
+        let a = choose(g, j, model, 1, &mut rng, &mut [], &mut mem);
+        assert!(
+            g.apply(j, a).is_ok(),
+            "opponent rejection seed {seed} seat {j}"
+        );
+        if g.players[j].ended_turn || !g.players[j].alive {
+            break;
+        }
+    }
+}
+fn main() {
+    let cfg = RulesConfig::default();
+    assert_eq!(taverngym::GAME_VERSION, PATCH);
+    assert!(cfg.timewarp_enabled && cfg.timewarp_turns == [6, 9]);
+    fs::create_dir_all("models").unwrap();
+    assert_eq!(Model::init().theta.len(), BASE + db().len() + 1);
+    let now = Instant::now();
+    let args: Vec<_> = std::env::args().collect();
+    if args.len() < 3 {
+        println!(
+            "ranker train END_BATCH [checkpoint] [--league] | eval MODEL_OR_base START N OUT [--league] | trace MODEL SEED [--league]"
+        );
+        return;
+    }
+    if args.iter().any(|s| s == "--league") {
+        assert!(
+            LEAGUE
+                .set(
+                    [0, 16, 40, 72, 104, 136, 160]
+                        .into_iter()
+                        .map(|i| if i == 0 {
+                            Model::init()
+                        } else {
+                            Model::load(&format!("models/b{i:04}.json"))
+                        })
+                        .collect()
+                )
+                .is_ok()
+        );
+    }
+    match args[1].as_str() {
+        "train" => {
+            let mut net = if args.len() > 3 {
+                Model::load(&args[3])
+            } else {
+                Model::init()
+            };
+            let end: usize = args[2].parse().unwrap();
+            assert!(end <= 3000);
+            while net.batch < end {
+                let start = if args.iter().any(|s| s == "--league") {
+                    8_000_000
+                } else {
+                    3_000_000
+                } + net.batch as u64 * BATCH as u64;
+                let (rows, grad) = games(&net, start, BATCH, 4);
+                net.update(&grad, mean(&rows));
+                if net.batch % 8 == 0 || net.batch == end {
+                    net.save();
+                    let (val, _) = games(&net, 8200000, 512, 3);
+                    println!(
+                        "{} | {:.3} | {:.3} | {} | {:.1}s",
+                        net.batch,
+                        mean(&rows),
+                        mean(&val),
+                        val.iter().map(|r| r.rejected).sum::<usize>(),
+                        now.elapsed().as_secs_f32()
+                    );
+                }
+            }
+        }
+        "eval" => {
+            let net = if ["base", "init"].contains(&args[2].as_str()) {
+                Model::init()
+            } else {
+                Model::load(&args[2])
+            };
+            let (r, _) = games(
+                &net,
+                args[3].parse().unwrap(),
+                args[4].parse().unwrap(),
+                if args[2] == "base" {
+                    0
+                } else if args.iter().any(|a| a == "--upgrade") {
+                    3
+                } else {
+                    1
+                },
+            );
+            println!(
+                "{} {:.4} {} rejects {:.1}s",
+                args[2],
+                mean(&r),
+                r.iter().map(|x| x.rejected).sum::<usize>(),
+                now.elapsed().as_secs_f32()
+            );
+            fs::write(&args[5], serde_json::to_vec(&r).unwrap()).unwrap();
+        }
+        "trace" => {
+            let net = Model::load(&args[2]);
+            game(
+                &net,
+                args[3].parse().unwrap(),
+                if args.iter().any(|a| a == "--upgrade") {
+                    3
+                } else {
+                    1
+                },
+                &mut [],
+                true,
+            );
+        }
+        _ => panic!("unknown command"),
+    }
+}

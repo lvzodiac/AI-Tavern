@@ -1,0 +1,13 @@
+param([Parameter(Mandatory=$true)][string]$Deps)
+$ErrorActionPreference = "Stop"
+$Deps = (Resolve-Path $Deps).Path
+$flags = @("--edition=2024", "-C", "opt-level=3", "-L", "dependency=$Deps")
+foreach ($crate in "serde","serde_json","taverngym") {
+    $libs = @(Get-ChildItem -LiteralPath $Deps -Filter "lib$crate-*.rlib")
+    if ($libs.Count -ne 1) { throw "Expected one release rlib for $crate in $Deps" }
+    $flags += @("--extern", "$crate=$($libs[0].FullName)")
+}
+foreach ($name in "sequence","score_synergy") {
+    & rustc @flags "$PSScriptRoot/$name.rs" -o "$PSScriptRoot/$name.exe"
+    if ($LASTEXITCODE -ne 0) { throw "Build failed for $name" }
+}
