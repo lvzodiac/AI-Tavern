@@ -427,10 +427,9 @@ def write_summary(folder, run, state, results, improved):
         lines.append("训练只更新主模型的路线评分参数。陪练使用固定存档，攻略规则不进入主模型。对照桌不使用攻略。")
     lines.extend(["", f"完整记录目录 {run.name}。以上均为本地模拟结果。"])
     content = "\n".join(lines) + "\n"
-    (run / "summary.md").write_text(content, encoding="utf8")
-    temporary = folder / "训练摘要.tmp"
-    temporary.write_text(content, encoding="utf8")
-    temporary.replace(folder / "训练摘要.md")
+    report = content.encode("utf8")
+    durable_write(run / "summary.md", report)
+    durable_write(folder / "训练摘要.md", report)
     print(f"{verdict}。摘要已写入 {folder / '训练摘要.md'}。", flush=True)
 
 
@@ -444,7 +443,10 @@ def main():
     p.add_argument("--test-mode", action="store_true")
     p.add_argument("--specialists", action="store_true")
     p.add_argument("--pause", action="store_true")
+    p.add_argument("--shutdown-after", action="store_true", help="关机前完成训练、复测和存档")
     args = p.parse_args()
+    if args.shutdown_after and (args.pause or args.test_mode):
+        p.error("自动关机只适用于正式训练。")
     if not (0 < args.minutes <= 480 and 1 <= args.batch_step <= 64 and args.blocks >= 0
             and 2 <= args.eval_games <= 8192 and args.patience >= 0):
         p.error("训练时间或评测设置超出范围")
@@ -470,13 +472,19 @@ def main():
                 state["budget"] = args.minutes * 60
                 save(run / "state.json", state)
             print(f"从第 {state['last']} 批继续，训练总时长 {state['budget']/60:g} 分钟。", flush=True)
+        if args.shutdown_after:
+            print("本次将在训练和复测成功结束、报告保存后关机。可以用暂停快捷方式提前结束。", flush=True)
         try:
             train(folder, run, state)
             if state["done"] and not state["test"]:
-                try:
-                    os.startfile(folder / "训练摘要.md")
-                except OSError:
-                    subprocess.Popen(["notepad.exe", str(folder / "训练摘要.md")])
+                if args.shutdown_after:
+                    if not pause_requested(folder):
+                        subprocess.run(["shutdown.exe", "/s", "/t", "0"], check=True)
+                else:
+                    try:
+                        os.startfile(folder / "训练摘要.md")
+                    except OSError:
+                        subprocess.Popen(["notepad.exe", str(folder / "训练摘要.md")])
         except KeyboardInterrupt:
             print("已暂停。下次打开可以从已有存档继续。")
             raise SystemExit(130) from None
