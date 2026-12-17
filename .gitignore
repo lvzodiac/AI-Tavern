@@ -14,6 +14,7 @@
 !/outputs/S15-RL/models/
 /outputs/S15-RL/models/*
 !/outputs/S15-RL/models/growth-b3544.json
+!/outputs/S15-RL/models/growth-b3752.json
 !/outputs/S15-RL/models/timewarp-b0296.json
 !/outputs/S15-RL/models/timewarp-b0304.json
 !/outputs/S15-RL/models/timewarp-b0312.json

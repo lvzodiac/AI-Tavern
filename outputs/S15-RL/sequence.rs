@@ -1232,6 +1232,7 @@ static RISK: std::sync::OnceLock<()> = std::sync::OnceLock::new();
 fn utility(place:u8)->f32 {
     1. - 0.5 * (f32::from(place==1)+f32::from(place<=4))
 }
+#[cfg(not(live_overlay))]
 fn main() {
     let cfg = RulesConfig::default();
     assert_eq!(taverngym::GAME_VERSION, PATCH);

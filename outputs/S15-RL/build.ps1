@@ -9,9 +9,11 @@ foreach ($crate in "serde","serde_json","taverngym") {
 }
 Push-Location -LiteralPath $PSScriptRoot
 try {
-    foreach ($name in "sequence","score_synergy") {
+    foreach ($name in "sequence","score_synergy","score_live") {
         $output = if ($name -eq "sequence") { "economy.exe" } else { "$name.exe" }
-        & rustc @flags "$name.rs" -o $output
+        $extra = @()
+        if ($name -eq "score_live") { $extra = @("--cfg","live_overlay","-A","dead_code","-A","unused_imports") }
+        & rustc @flags @extra "$name.rs" -o $output
         if ($LASTEXITCODE -ne 0) { throw "Build failed for $name" }
     }
 } finally {
