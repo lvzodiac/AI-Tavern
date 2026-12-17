@@ -7,7 +7,12 @@ foreach ($crate in "serde","serde_json","taverngym") {
     if ($libs.Count -ne 1) { throw "Expected one release rlib for $crate in $Deps" }
     $flags += @("--extern", "$crate=$($libs[0].FullName)")
 }
-foreach ($name in "sequence","score_synergy") {
-    & rustc @flags "$PSScriptRoot/$name.rs" -o "$PSScriptRoot/$name.exe"
-    if ($LASTEXITCODE -ne 0) { throw "Build failed for $name" }
+Push-Location -LiteralPath $PSScriptRoot
+try {
+    foreach ($name in "sequence","score_synergy") {
+        & rustc @flags "$name.rs" -o "$name.exe"
+        if ($LASTEXITCODE -ne 0) { throw "Build failed for $name" }
+    }
+} finally {
+    Pop-Location
 }
