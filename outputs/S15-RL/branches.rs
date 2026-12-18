@@ -99,11 +99,13 @@ fn trade_source(card: CardId) -> bool {
     script(card).is_some_and(|s| s.on_sell.is_some()) || db().get(card).mech.has(Mech::BATTLECRY)
 }
 
-fn routes(g: &Game, p: usize, net: &Model, base: Action) -> Vec<Route> {
+fn routes(g: &Game, p: usize, net: &Model, base: Action, style: u8) -> Vec<Route> {
     let s = &g.players[p];
     let mask = g.legal_mask(p);
     let legal = |a: Action| mask.get(a.encode()).copied().unwrap_or(false);
     let mut result = vec![single(base)];
+    let specialized = trained_specialist(style);
+    let growth = if specialized { style } else { 2 };
     let full = s.board.len() == g.cfg.board_size;
     let mut sellers: Vec<_> = s
         .board
@@ -111,7 +113,7 @@ fn routes(g: &Game, p: usize, net: &Model, base: Action) -> Vec<Route> {
         .enumerate()
         .filter(|(i, _)| legal(Action::Sell(*i)))
         .map(|(i, m)| {
-            let keep = encode(net, g, p, m, i, true).z + growth_bonus(g, p, m.card, 2, true);
+            let keep = encode(net, g, p, m, i, true).z + growth_bonus(g, p, m.card, growth, true);
             (m, keep)
         })
         .collect();
@@ -129,7 +131,7 @@ fn routes(g: &Game, p: usize, net: &Model, base: Action) -> Vec<Route> {
         if eval.x[9] > 0. {
             continue;
         } // Let the base policy resolve immediate triples.
-        let value = eval.z + growth_bonus(g, p, card, 2, false);
+        let value = eval.z + growth_bonus(g, p, card, growth, false);
         options.push((card, Some(b.sid), None, value));
     }
     for h in s
@@ -143,7 +145,7 @@ fn routes(g: &Game, p: usize, net: &Model, base: Action) -> Vec<Route> {
                 m.card,
                 None,
                 Some(h.hid),
-                encode(net, g, p, m, 0, false).z + growth_bonus(g, p, m.card, 2, false),
+                encode(net, g, p, m, 0, false).z + growth_bonus(g, p, m.card, growth, false),
             ));
         }
     }
@@ -184,6 +186,13 @@ fn routes(g: &Game, p: usize, net: &Model, base: Action) -> Vec<Route> {
     if let Some(i) = trade {
         plan(i, true, 0);
     }
+    #[cfg(specialist_league)]
+    if specialized && let Some(i) = options.iter().position(|(card, sid, _, _)| {
+        !is_core(*card, (style as usize - 10) % 10)
+            && specialist_cycle_card(g,p,style,*card,*sid)
+    }) && Some(i) != trade {
+        plan(i, true, 0);
+    }
     if !options.is_empty() {
         plan(0, false, 0);
         if full && g.turn >= 9 {
@@ -195,6 +204,29 @@ fn routes(g: &Game, p: usize, net: &Model, base: Action) -> Vec<Route> {
                 .position(|x| x.1.is_none() != options[0].1.is_none())
                 .unwrap_or(1);
             plan(other, false, 0);
+        }
+    }
+    // If a sale can fund the next purchase, test the whole sale/buy/play route.
+    // The shop entity is checked again after the sale.
+    if specialized && full && s.hand.len() < g.cfg.hand_size {
+        if let Some((seller, _)) = sellers.first() {
+            let mut affordable: Vec<_> = s.shop.iter().filter_map(|b| {
+                let Item::Minion(m) = &b.item else { return None; };
+                let k = s.shop.iter().position(|x| x.sid == b.sid)?;
+                let (price, _, _) = g.slot_price(p, k)?;
+                if legal(Action::Buy(k)) || price > s.gold + 1 || price <= s.gold { return None; }
+                let value = encode(net, g, p, m, k, false).z + growth_bonus(g,p,m.card,growth,false);
+                Some((b.sid, m.card, value))
+            }).collect();
+            affordable.sort_by(|a,b| b.2.total_cmp(&a.2));
+            if let Some((sid, card, _)) = affordable.first() {
+                result.push(Route {
+                    steps: VecDeque::from([Intent::Sell(seller.eid, seller.card),
+                        Intent::Buy(*sid,*card), Intent::Play(*card,None)]),
+                    old_hand: s.hand.iter().map(|h|h.hid).collect(),
+                    swap:true, ..Default::default()
+                });
+            }
         }
     }
     for a in (0..s.board.len())
@@ -355,7 +387,7 @@ fn branch_choice(
     rng: &mut Rng,
     grad: &mut [f32],
 ) -> Option<(Route, bool)> {
-    let candidates = routes(g, p, net, base);
+    let candidates = routes(g, p, net, base, mem.growth);
     if candidates.len() < 2 {
         return None;
     }
@@ -363,7 +395,7 @@ fn branch_choice(
     let before = board_metrics(g, p);
     let mut scored = Vec::new();
     for (i, route) in candidates.into_iter().enumerate() {
-        let Some((x,_)) = simulate(g, p, net, mem, route.clone(), i == 0, seed, before, None) else {
+        let Some((x, outcome)) = simulate(g, p, net, mem, route.clone(), i == 0, seed, before, None) else {
             if i == 0 {
                 return None;
             }
@@ -374,6 +406,12 @@ fn branch_choice(
                 .zip(&net.theta[plan_start()..])
                 .map(|(v, w)| v * w)
                 .sum::<f32>();
+        #[cfg(specialist_league)]
+        let score = score + if trained_specialist(mem.growth) {
+            specialist_route_value(g, &outcome, p, mem.growth, &x)
+        } else { 0. };
+        #[cfg(not(specialist_league))]
+        let _ = outcome;
         scored.push((route, x, score));
     }
     if scored.len() < 2 {

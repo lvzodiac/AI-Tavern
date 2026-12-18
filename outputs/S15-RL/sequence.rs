@@ -585,7 +585,17 @@ fn growth_level(g: &Game, p: usize, style: u8) -> f32 {
         || (s.board.len() < 3 && s.tier >= 3 && g.turn < target + 2) {
         return -1.25;
     }
-    if s.tier == 1 { 5. } else if s.tier == 5 { 1.4 } else { 2.5 }
+    let v = if s.tier == 1 { 5. } else if s.tier == 5 { 1.4 } else { 2.5 };
+    #[cfg(specialist_league)]
+    if style >= 10 { return v + specialist_level(g, p, style); }
+    v
+}
+
+fn trained_specialist(style: u8) -> bool {
+    #[cfg(specialist_league)]
+    if style >= 10 { return profile((style as usize - 10) / 10).is_some(); }
+    let _ = style;
+    false
 }
 
 static GUARD: std::sync::OnceLock<()> = std::sync::OnceLock::new();
@@ -815,7 +825,8 @@ fn choose(
             })
             .min_by(|a, b| a.z.total_cmp(&b.z));
         if let Some(w) = &weak {
-            if s.hand.iter().any(|h|matches!(&h.item,Item::Minion(m) if m.triple_reward||encode(net,g,p,m,0,false).z>w.z+0.5)){return Action::Sell(w.idx)}
+            if s.hand.iter().any(|h|matches!(&h.item,Item::Minion(m) if m.triple_reward||encode(net,g,p,m,0,false).z
+                + if trained_specialist(mem.growth) { growth_bonus(g,p,m.card,mem.growth,false) } else { 0. } >w.z+0.5)){return Action::Sell(w.idx)}
         }
     }
     let mut options = Vec::with_capacity(8);
@@ -1263,6 +1274,17 @@ fn main() {
     assert_eq!(Model::init().theta.len(), weights_len());
     let now = Instant::now();
     let args: Vec<_> = std::env::args().collect();
+    #[cfg(specialist_league)]
+    if let Some(path) = args.iter().find_map(|a| a.strip_prefix("--specialist-profiles=")) {
+        assert!(args.iter().any(|a| a == "--specialists"));
+        let profiles: Vec<Option<SpecialistProfile>> = serde_json::from_slice(&fs::read(path).unwrap()).unwrap();
+        assert_eq!(profiles.len(), 7);
+        for cfg in profiles.iter().flatten() {
+            assert!([cfg.core,cfg.link,cfg.retain,cfg.pivot,cfg.level,cfg.economy,cfg.search]
+                .iter().all(|x| x.is_finite() && *x >= 0. && *x <= 5.));
+        }
+        SPECIALIST_PROFILES.set(profiles).ok().unwrap();
+    }
     #[cfg(specialist_league)]
     if args.iter().any(|a| a == "--audit-lineups") {
         assert!(args[1] == "eval" && args.iter().any(|a| a == "--upgrade"));

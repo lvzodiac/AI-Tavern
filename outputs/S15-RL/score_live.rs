@@ -279,7 +279,7 @@ fn plan(mut g: Game, net: &Model, s: &Snapshot) -> Option<Value> {
     let p = &g.players[0];
     let mut choices = vec![];
     let mut ordinary = if s.turn >= 5 {
-        routes(&g, 0, net, base)
+        routes(&g, 0, net, base, 2)
     } else {
         vec![single(base)]
     };

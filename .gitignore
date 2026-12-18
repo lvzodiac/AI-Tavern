@@ -1,6 +1,7 @@
 /*
 !/.gitignore
 !/README.md
+!/接手说明.md
 !/AutoTavern-LICENSE
 !/AutoTavern-NOTICE
 !/outputs/
@@ -10,6 +11,7 @@
 !/outputs/S15-RL/*.rs
 !/outputs/S15-RL/*.py
 !/outputs/S15-RL/sequence.cmd
+!/outputs/S15-RL/specialists.cmd
 !/outputs/S15-RL/build.ps1
 !/outputs/S15-RL/models/
 /outputs/S15-RL/models/*

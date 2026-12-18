@@ -8,6 +8,23 @@ Windows 本地酒馆战棋策略实验。当前训练入口位于 outputs/S15-RL
 
     ./build.ps1 -Deps C:/AutoTavern/target/release/deps
 
+## 当前阶段：独立训练七个陪练
+
+先读 [接手说明](接手说明.md) 了解总目标、最新结果和接手顺序。当前主模型保留 3752，本阶段先提高陪练的阵容运营和终盘强度。
+
+在 outputs/S15-RL 使用下面的独立训练入口，桌面有对应快捷方式。
+
+    ./specialists.cmd --minutes 120
+    ./specialists.cmd --minutes 360
+    ./specialists.cmd --minutes 360 --shutdown-after
+    ./specialists.cmd --pause
+
+specialist-coach.exe 用现有模拟器进行配对评测。每次只调整一个陪练的七个参数，其他七个座位的策略在配对中固定。候选利用八步路线试算，考虑发动、经济循环、出售筹资、核心牌保留、换怪和升本。排名占主要权重，开放种族的指定核心联动及终盘成长作为辅助目标。开发评测和筛选复测使用不同随机种子，合格候选才保存。最终再对每个陪练单独使用原七席桌复测，并测试七个新陪练一起上桌。
+
+正式存档和报告在 specialist-training，每次尝试保存，可暂停继续。训练结束后额外进行独立复测，自动关机版在报告写完后关机。best_profiles.json 是独立的陪练候选，主模型训练和悬浮窗不会自动加载它。流程测试写入 specialist-test。
+
+    ./specialists.cmd --test-mode --trials 7 --minutes 10
+
 ## 七席攻略陪练
 
 在 outputs/S15-RL 运行以下命令，首次用 3752 开始。桌面上的「七席训练2小时」「七席训练6小时」「暂停七席训练」分别对应下面三条命令。新电脑构建后也可直接运行命令。
