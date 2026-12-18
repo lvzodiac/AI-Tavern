@@ -1,6 +1,30 @@
 // Built only into the offline league executable. Seat numbers are independent
 // of the learner's opening. No policy here receives a mutable model or gradient.
 static SPECIALISTS: std::sync::OnceLock<Model> = std::sync::OnceLock::new();
+static AUDIT_LINEUPS: std::sync::OnceLock<()> = std::sync::OnceLock::new();
+
+fn audit_lineups(g: &Game, p: usize, seed: u64, last_recruit: &[u32; 8]) -> Vec<serde_json::Value> {
+    (0..8).map(|rel| {
+        let j = (p + rel) % 8;
+        let pl = &g.players[j];
+        let specialist = if rel == 0 || SPECIALISTS.get().is_none() { None } else { Some(seat(seed, rel)) };
+        let board: Vec<_> = pl.last_board.iter().map(|m| {
+            let d = db().get(m.card);
+            json!({
+                "id": engine_id(m.card), "name": d.name_zh, "atk": m.atk, "hp": m.hp,
+                "tier": m.tier, "golden": m.golden, "keywords": m.kw.0, "races": m.races.0,
+                "shield": m.has(Kw::DIVINE_SHIELD), "venom": m.has(Kw::VENOMOUS),
+                "reborn": m.has(Kw::REBORN), "windfury": m.has(Kw::WINDFURY),
+                "attached": m.attached.iter().map(|&c| engine_id(c)).collect::<Vec<_>>(),
+                "text": d.text_zh
+            })
+        }).collect();
+        json!({
+            "seat": specialist, "place": pl.placement, "turn": last_recruit[j], "tier": pl.tier,
+            "direction": specialist.map(|s| direction(g, j, s)), "board": board
+        })
+    }).collect()
+}
 
 fn seat(seed: u64, rel: usize) -> usize {
     (rel - 1 + (seed / 8 % 7) as usize) % 7

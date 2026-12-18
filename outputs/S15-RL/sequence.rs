@@ -962,6 +962,9 @@ struct Row {
     #[cfg(specialist_league)]
     #[serde(skip_serializing_if="Vec::is_empty")]
     rivals: Vec<[usize;6]>,
+    #[cfg(specialist_league)]
+    #[serde(skip_serializing_if="Vec::is_empty")]
+    lineups: Vec<serde_json::Value>,
     boards: Vec<[i64; 5]>,
 }
 include!("branches.rs");
@@ -977,6 +980,8 @@ fn game(net: &Model, seed: u64, mode: usize, grad: &mut [f32], trace: bool) -> R
         ..Default::default()
     };
     let mut log = vec![];
+    #[cfg(specialist_league)]
+    let mut last_recruit = [0; 8];
     for _ in 0..1000 {
         if g.is_over() || g.stopped_reason.is_some() {
             break;
@@ -985,6 +990,8 @@ fn game(net: &Model, seed: u64, mode: usize, grad: &mut [f32], trace: bool) -> R
             if !g.needs_action(j) {
                 continue;
             }
+            #[cfg(specialist_league)]
+            { last_recruit[j] = g.turn; }
             if j != p {
                 opponent(&mut g, j, (j + 8 - p) % 8, seed);
                 continue;
@@ -1131,6 +1138,10 @@ fn game(net: &Model, seed: u64, mode: usize, grad: &mut [f32], trace: bool) -> R
     assert!(g.is_over() && g.stopped_reason.is_none(), "seed {seed}");
     #[cfg(specialist_league)]
     if SPECIALISTS.get().is_some() && mode==3 {row.rivals=rival_rows(&g,p,seed);}
+    #[cfg(specialist_league)]
+    if AUDIT_LINEUPS.get().is_some() && mode==3 {
+        row.lineups = audit_lineups(&g, p, seed, &last_recruit);
+    }
     row.opening = mem.opening.take();
     row.place = g.players[p].placement;
     assert!((1..=8).contains(&row.place));
@@ -1252,6 +1263,11 @@ fn main() {
     assert_eq!(Model::init().theta.len(), weights_len());
     let now = Instant::now();
     let args: Vec<_> = std::env::args().collect();
+    #[cfg(specialist_league)]
+    if args.iter().any(|a| a == "--audit-lineups") {
+        assert!(args[1] == "eval" && args.iter().any(|a| a == "--upgrade"));
+        AUDIT_LINEUPS.set(()).unwrap();
+    }
     if args.len() < 3 {
         println!(
             "ranker train END_BATCH [checkpoint] [--league] | eval MODEL_OR_base START N OUT [--league] | trace MODEL SEED [--league]"
