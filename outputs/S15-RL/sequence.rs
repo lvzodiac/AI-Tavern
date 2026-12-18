@@ -751,6 +751,8 @@ fn choose(
         return a;
     }
     if let Some(top) = s.pending.last() {
+        #[cfg(specialist_league)]
+        if let Some(a) = activation_target(g,p,mem.growth) { return a; }
         if mem.growth >= 2 && let Pending::Discover { options, .. } = top {
             let mask = g.legal_mask(p);
             if let Some(i) = options.iter().enumerate().filter(|(i, _)| *i < 16 && mask[Action::Choose(*i).encode()])
@@ -993,6 +995,8 @@ fn game(net: &Model, seed: u64, mode: usize, grad: &mut [f32], trace: bool) -> R
     let mut log = vec![];
     #[cfg(specialist_league)]
     let mut last_recruit = [0; 8];
+    #[cfg(specialist_league)]
+    let mut activity = [EffectActivity::default(); 8];
     for _ in 0..1000 {
         if g.is_over() || g.stopped_reason.is_some() {
             break;
@@ -1004,6 +1008,11 @@ fn game(net: &Model, seed: u64, mode: usize, grad: &mut [f32], trace: bool) -> R
             #[cfg(specialist_league)]
             { last_recruit[j] = g.turn; }
             if j != p {
+                #[cfg(specialist_league)]
+                if let Some(frozen) = SPECIALISTS.get() {
+                    specialist_turn(&mut g, j, (j+8-p)%8, seed, frozen, &mut activity[j]);
+                    continue;
+                }
                 opponent(&mut g, j, (j + 8 - p) % 8, seed);
                 continue;
             }
@@ -1151,7 +1160,7 @@ fn game(net: &Model, seed: u64, mode: usize, grad: &mut [f32], trace: bool) -> R
     if SPECIALISTS.get().is_some() && mode==3 {row.rivals=rival_rows(&g,p,seed);}
     #[cfg(specialist_league)]
     if AUDIT_LINEUPS.get().is_some() && mode==3 {
-        row.lineups = audit_lineups(&g, p, seed, &last_recruit);
+        row.lineups = audit_lineups(&g, p, seed, &last_recruit, &activity);
     }
     row.opening = mem.opening.take();
     row.place = g.players[p].placement;
@@ -1220,8 +1229,6 @@ fn mean(r: &[Row]) -> f32 {
 }
 static LEAGUE: std::sync::OnceLock<Vec<Model>> = std::sync::OnceLock::new();
 fn opponent(g: &mut Game, j: usize, rel: usize, seed: u64) {
-    #[cfg(specialist_league)]
-    if let Some(net)=SPECIALISTS.get(){return specialist_turn(g,j,rel,seed,net);}
     let Some(pool) = LEAGUE.get() else {
         bot::play_turn(g, j);
         return;
@@ -1280,6 +1287,7 @@ fn main() {
         let profiles: Vec<Option<SpecialistProfile>> = serde_json::from_slice(&fs::read(path).unwrap()).unwrap();
         assert_eq!(profiles.len(), 7);
         for cfg in profiles.iter().flatten() {
+            if let Some(e) = &cfg.effects { e.validate(); }
             assert!([cfg.core,cfg.link,cfg.retain,cfg.pivot,cfg.level,cfg.economy,cfg.search]
                 .iter().all(|x| x.is_finite() && *x >= 0. && *x <= 5.));
         }

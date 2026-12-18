@@ -229,6 +229,14 @@ fn routes(g: &Game, p: usize, net: &Model, base: Action, style: u8) -> Vec<Route
             }
         }
     }
+    #[cfg(specialist_league)]
+    if effects(style).is_some() {
+        effect_routes(g,p,base,&mut result);
+        for a in [Action::Upgrade,Action::Refresh] {
+            if a != base && legal(a) { result.push(single(a)); }
+        }
+        return result;
+    }
     for a in (0..s.board.len())
         .map(Action::Activate)
         .chain([Action::Upgrade, Action::Refresh])

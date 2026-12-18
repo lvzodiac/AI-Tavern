@@ -13,6 +13,8 @@ struct SpecialistProfile {
     level: f32,
     economy: f32,
     search: f32,
+    #[serde(default)]
+    effects: Option<EffectProfile>,
 }
 static SPECIALIST_PROFILES: std::sync::OnceLock<Vec<Option<SpecialistProfile>>> =
     std::sync::OnceLock::new();
@@ -21,7 +23,8 @@ fn profile(seat: usize) -> Option<&'static SpecialistProfile> {
     SPECIALIST_PROFILES.get()?.get(seat)?.as_ref()
 }
 
-fn audit_lineups(g: &Game, p: usize, seed: u64, last_recruit: &[u32; 8]) -> Vec<serde_json::Value> {
+fn audit_lineups(g: &Game, p: usize, seed: u64, last_recruit: &[u32; 8],
+                 activity: &[EffectActivity; 8]) -> Vec<serde_json::Value> {
     (0..8).map(|rel| {
         let j = (p + rel) % 8;
         let pl = &g.players[j];
@@ -40,10 +43,13 @@ fn audit_lineups(g: &Game, p: usize, seed: u64, last_recruit: &[u32; 8]) -> Vec<
         json!({
             "seat": specialist, "place": pl.placement, "turn": last_recruit[j], "tier": pl.tier,
             "lobby_races": g.lobby_races.0,
+            "effects": effect_audit(pl, activity[j]),
             "direction": specialist.map(|s| direction(g, j, s)), "board": board
         })
     }).collect()
 }
+
+include!("specialist_effects.rs");
 
 fn seat(seed: u64, rel: usize) -> usize {
     (rel - 1 + (seed / 8 % 7) as usize) % 7
@@ -361,12 +367,17 @@ fn specialist_route_value(before: &Game, after: &Game, p: usize, style: u8, x: &
         }).sum()
     };
     let reserve = (engines(after) - engines(before)).clamp(-3., 3.);
+    let economy = if let Some(weights) = &cfg.effects {
+        effect_value(&before.players[p], &after.players[p], i, weights)
+    } else {
+        cfg.economy * (x[9] + x[10] + x[11] + x[17] * 0.6)
+    };
     cfg.search * (0.7 * x[4] + 0.4 * x[13] + cfg.link * reserve + 0.5 * x[8]
-        + cfg.level * x[6] * 0.4 + cfg.economy * (x[9] + x[10] + x[11] + x[17] * 0.6)
+        + cfg.level * x[6] * 0.4 + economy
         + 0.7 * x[15] + 0.25 * x[3])
 }
 
-fn specialist_turn(g: &mut Game, j: usize, rel: usize, seed: u64, net: &Model) {
+fn specialist_turn(g: &mut Game, j: usize, rel: usize, seed: u64, net: &Model, activity: &mut EffectActivity) {
     let seat = seat(seed, rel);
     let i = direction(g, j, seat);
     let mut mem = Memory {
@@ -380,6 +391,12 @@ fn specialist_turn(g: &mut Game, j: usize, rel: usize, seed: u64, net: &Model) {
     let mut ordered = false;
     let mut route = Route::default();
     let mut searches = 0;
+    let extended = effects(mem.growth).is_some();
+    let primary = PRIORITIES[seat][0];
+    let initial = g.players[j].board.clone();
+    let mut refilled = false;
+    let mut reused = false;
+    let mut active = false;
     for _ in 0..200 {
         if g.turn != turn || !g.needs_action(j) {
             break;
@@ -501,12 +518,13 @@ fn specialist_turn(g: &mut Game, j: usize, rel: usize, seed: u64, net: &Model) {
         }
         if let Some(cfg) = profile(seat)
             && !locked && !mem.buy.is_some()
-            && route.steps.is_empty() && searches < 2 && cfg.search > 0.
+            && route.steps.is_empty() && searches < if extended && turn>=8 {3} else {2} && cfg.search > 0.
             && g.turn >= 5 && g.players[j].board.len() >= 4
             && g.players[j].pending.is_empty() && g.players[j].hand_page == 0
             && g.players[j].actions_this_turn < 36
-            && matches!(a, Action::Buy(_) | Action::Sell(_) | Action::Refresh |
+            && (matches!(a, Action::Buy(_) | Action::Sell(_) | Action::Refresh |
                 Action::Upgrade | Action::Activate(_) | Action::EndTurn)
+                || extended && matches!(a,Action::Play{..}|Action::Magnetize{..}))
             && let Some((mut selected, alternative)) =
                 branch_choice(g, j, net, a, &mem, false, &mut rng, &mut [])
         {
@@ -517,14 +535,34 @@ fn specialist_turn(g: &mut Game, j: usize, rel: usize, seed: u64, net: &Model) {
                 route = selected;
             }
         }
+        let pl = &g.players[j];
+        active |= engine_present(&pl.board,primary);
+        let cash = pl.gold;
+        let hand = pl.hand.len();
+        let spent = pl.stats.gold_spent_total;
         assert!(
             g.apply(j, a).is_ok(),
             "illegal specialist move {seed} seat {seat} {a:?}"
         );
-        if g.players[j].ended_turn || !g.players[j].alive {
+        let pl = &g.players[j];
+        if a != Action::EndTurn && g.turn == turn {
+            reused |= refilled && (pl.stats.gold_spent_total > spent ||
+                matches!(a,Action::Play{..}|Action::Magnetize{..}));
+            refilled |= pl.gold > cash || (pl.hand.len() > hand && !matches!(a,Action::Buy(_)));
+        }
+        if pl.ended_turn || !pl.alive {
             break;
         }
     }
+    let last = &g.players[j].last_board;
+    let growth = retained_growth(&initial,last);
+    if active && growth > 0 {
+        activity.powered_turns += 1;
+        activity.gains += growth;
+        activity.reused_turns += u32::from(reused);
+    }
+    if turn == 12 { activity.turn12 = last.iter().map(permanent).sum(); }
+    if turn == 14 { activity.turn14 = last.iter().map(permanent).sum(); }
 }
 
 fn rival_rows(g: &Game, p: usize, seed: u64) -> Vec<[usize; 6]> {
